@@ -130,9 +130,9 @@ export function openPairingCard(root: UiRoot, opts: PairingCardOptions): ModalHa
     body: [
       h('p', {}, 'Daemon: ', pill.el),
       h('p', {}, 'Token: ', status.el),
-      h('p', {}, 'Create a site token on this PC, then choose "Set Token…" and paste it into the browser dialog:'),
-      h('pre', {}, `aetherd token create --site ${opts.site}`),
-      h('p', { class: 'hint' }, 'Not running? "Wake" launches it through the aether:// protocol (aetherd install registers it).'),
+      h('p', {}, 'Create a site token on this PC, then click "Set Token…" and paste it into the browser dialog:'),
+      h('pre', {}, `& "$env:LOCALAPPDATA\\Aether\\aetherd.exe" token create --site ${opts.site}`),
+      h('p', { class: 'hint' }, 'Set a token before clicking "Wake". When asleep, "Wake" launches aetherdw.exe via aether:// (registered by aetherd.exe install).'),
       opts.about ? h('p', { class: 'hint' }, opts.about) : null,
     ].filter((n): n is NonNullable<typeof n> => n !== null),
     actions: [

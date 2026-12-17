@@ -37,7 +37,7 @@ usage: aetherd <command> [flags]
 
 commands:
   run                         run in the foreground (logs to stderr and file)
-  wake                        start in the background if not running (aether://wake)
+  wake                        run silently for aether://wake (windowless via aetherdw.exe)
   status                      show daemon status
   stop                        drain and stop the daemon
   token create --site S [--label L]   create a site token (printed once)
@@ -374,6 +374,7 @@ func cmdInstall(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	prevPort := cfg.Port
 	if *archive != "" {
 		abs, err := filepath.Abs(*archive)
 		if err != nil {
@@ -390,17 +391,22 @@ func cmdInstall(args []string, stdout io.Writer) error {
 	if err := config.Save(dataDir, cfg); err != nil {
 		return err
 	}
-	if _, err := bootstrap.EnsureAdminToken(dataDir); err != nil {
+	adminTok, err := bootstrap.EnsureAdminToken(dataDir)
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "config: %s\n", config.ConfigPath(dataDir))
+	prevAddr := "127.0.0.1:" + strconv.Itoa(prevPort)
+	if st, err := bootstrap.AdminCall(prevAddr, adminTok, http.MethodGet, "/v1/admin/status", 500*time.Millisecond); err == nil && st["state"] != "draining" {
+		fmt.Fprintln(stdout, "note: aetherd is currently running; run `aetherd.exe stop` (or `aetherd stop`) so config changes take effect on next wake")
+	}
 	if cfg.ArchiveRoot == "" {
 		fmt.Fprintln(stdout, "warning: archiveRoot is not set; re-run with --archive <dir>")
 	}
 	exe := filepath.Join(dataDir, "aetherdw.exe")
 	if runtime.GOOS == "windows" {
 		if _, err := os.Stat(exe); err != nil {
-			fmt.Fprintf(stdout, "warning: %s not found; copy aetherdw.exe there (make daemon-deploy)\n", exe)
+			return fmt.Errorf("%s not found; build or copy aetherdw.exe into %s (or run `make daemon-deploy` from WSL) and re-run install to register aether://", exe, dataDir)
 		}
 	}
 	if err := winreg.Install(exe); err != nil {
