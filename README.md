@@ -14,7 +14,7 @@ AetherDownloader splits browser-authenticated scraping from filesystem and downl
 ### Security Model (`aetherd`)
 - **Loopback-only HTTP server** (`127.0.0.1`) with strict `Host` validation and `NoCORS` middleware (rejects `OPTIONS` preflight requests with `403` and emits no `Access-Control-*` headers).
 - **Scoped authentication:** per-site tokens sent via `X-Aether-Token` (SHA-256 hashed in SQLite) for `pixiv` and `zerochan`, plus a separate local `admin.token` for CLI `/v1/admin/*` commands.
-- **Locked archive root:** `archiveRoot` can only be set in `config.toml` (never over HTTP). On Windows it must be a **local fixed NTFS drive** (no UNC/SMB network shares, no removable USB drives, no exFAT/FAT32/ReFS), even when `dupMode = "copy"`.
+- **Locked archive root:** `archiveRoot` can only be set in `config.toml` (never over HTTP). On Windows it must be a **local fixed NTFS or exFAT drive** (no UNC/SMB network shares, no removable USB drives, no FAT32/ReFS). Duplicate multi-folder placements currently always use `copy` (`dupMode = "hardlink"` is accepted in config and reported in `/v1/capabilities` on NTFS, while `aetherd status` reports `dupModeEffective = "copy"`). exFAT is not journaled: shut down cleanly and do not keep sidecar files open in other programs while the daemon updates them.
 - **Unprivileged install:** `install` writes only under `HKCU` (no administrator elevation required), and `aetherd` binds loopback-only `127.0.0.1` (no Windows Firewall prompt).
 - **Strict transfer & filesystem bounds:** CDN host/path/extension allowlists, UTF-16 path length budgets, Windows reserved-name neutralization, and `os.Root` containment with non-clobbering atomic publishing.
 
@@ -29,7 +29,7 @@ AetherDownloader splits browser-authenticated scraping from filesystem and downl
 ### Zerochan (`aether-zerochan.user.js`)
 - Full-resolution downloads from thumbnail grids and detail pages.
 - Automatic detail-page fallback (`needsBrowser` repair) when inferred CDN URLs fail, plus manual HUD repair retry.
-- Multi-page tag and listing batch crawling with folder-scoped deduplication and configurable duplicate handling (`copy` by default, or opt-in NTFS `hardlink` via `dupMode`).
+- Multi-page tag and listing batch crawling with folder-scoped deduplication and `dupMode` configuration (currently copies duplicate placements across folders; `dupModeEffective` reports `"copy"`).
 - Hover preview on listing grids with explicit full-resolution zoom.
 
 ### Keyboard Shortcuts
@@ -45,7 +45,7 @@ AetherDownloader splits browser-authenticated scraping from filesystem and downl
 Follow these four steps in order: **1. Daemon -> 2. Build & Install Userscripts -> 3. Create Tokens & Pair -> 4. Verify End-to-End**.
 
 ### Prerequisites
-- **Windows 10/11** with a **local fixed NTFS drive** for the archive folder
+- **Windows 10/11** with a **local fixed NTFS or exFAT drive** for the archive folder
 - **Go `1.27+`** (or Go `1.21+`, which automatically downloads the Go `1.27` toolchain declared in `daemon/go.mod`)
 - **Node.js `22.18+` or `24 LTS`** (`23.x` / `25.x` unsupported by Vitest; Node `22.18+` is required for native TypeScript imports in `build-userscripts.js`) & **npm**
 - **Tampermonkey** on Chrome/Edge/Brave or Firefox
@@ -74,7 +74,7 @@ $cli = "$dest\aetherd.exe"
 Notes:
 - Uses `Push-Location` / `Pop-Location` because PowerShell 5.1 rejects `&&`.
 - Builds both `aetherd.exe` and `aetherdw.exe` into `%LOCALAPPDATA%\Aether`.
-- Replace `$env:USERPROFILE\ArtArchive` with any local fixed NTFS folder if desired (never include a trailing backslash inside quotes).
+- Replace `$env:USERPROFILE\ArtArchive` with any local fixed NTFS or exFAT folder if desired (never include a trailing backslash inside quotes).
 - `$cli` is a session variable; in a new terminal, re-create it with `$cli = "$env:LOCALAPPDATA\Aether\aetherd.exe"` (or optionally add `%LOCALAPPDATA%\Aether` to your User `PATH`).
 
 #### Option B — WSL + Windows (builds in WSL, deploys to Windows)
@@ -188,10 +188,10 @@ maxPathLen = 200
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `archiveRoot` | *(required for saving)* | Absolute path on a local fixed NTFS drive (Windows); network/UNC shares and removable/non-NTFS drives rejected |
+| `archiveRoot` | *(required for saving)* | Absolute path on a local fixed NTFS or exFAT drive (Windows); network/UNC shares, removable drives, FAT32 and ReFS rejected |
 | `port` | `17841` | Loopback port (`1024`–`65535`) |
 | `idleTimeout` | `"15m"` | Go duration string before idle shutdown (`"0"` disables auto-exit) |
-| `dupMode` | `"copy"` | `"copy"` or `"hardlink"` (Zerochan multi-folder placements) |
+| `dupMode` | `"copy"` | `"copy"` or `"hardlink"` accepted in config; duplicate multi-folder placement currently copies files (`dupModeEffective: "copy"` in `status`), and `/v1/capabilities` reports hardlink support on NTFS only |
 | `maxPathLen` | `200` | Relative path cap in UTF-16 code units (`40`–`1000`) |
 | `ffmpeg` | *(optional)* | Path to `ffmpeg` executable |
 
@@ -212,7 +212,7 @@ Templates are edited in the userscript Settings modal and validated/rendered by 
 | --- | --- |
 | `"aetherd is not installed or failed to start"` | `aetherdw.exe` is missing in `%LOCALAPPDATA%\Aether` (re-run Step 1 and `aetherd.exe install`), or answering the first `aether://` prompt / Windows Defender scan exceeded the 10 s wake budget (click **Wake** again). |
 | `"rejected the token"` / `401` | Wrong site's token, pasted `admin.token`, or minted the token with a Linux `aetherd` binary instead of Windows `aetherd.exe`. Re-create the token with Windows `aetherd.exe` and paste it via **Set Token…**. |
-| `"not writable"` / `archive_unavailable` | `archiveRoot` is unset, the daemon wasn't stopped after `install --archive`, or the drive is not a local fixed NTFS volume. Run `stop`, verify `install --archive` points to a local fixed NTFS folder, and wake again. |
+| `"not writable"` / `archive_unavailable` | `archiveRoot` is unset, the daemon wasn't stopped after `install --archive`, or the drive is not a local fixed NTFS or exFAT volume. Run `stop`, verify `install --archive` points to a local fixed NTFS or exFAT folder, and wake again. |
 | Userscript not running / missing in Tampermonkey menu | Chrome **Allow User Scripts** (or Developer Mode) is not enabled under `chrome://extensions`, or the Pixiv/Zerochan tab wasn't reloaded after enabling it. |
 
 For foreground diagnostics and logs, run `& $cli run` in a terminal and inspect `%LOCALAPPDATA%\Aether\logs\aetherd.log` and `crash.log`.
@@ -223,7 +223,7 @@ For foreground diagnostics and logs, run `& $cli run` in a terminal and inspect 
 # Daemon: go vet, -race unit & e2e tests, and Windows cross-vet
 make daemon-test
 
-# Daemon: run native Windows NTFS / mutex / render test binaries via WSL
+# Daemon: run native Windows filesystem / mutex / render test binaries via WSL
 make daemon-test-win
 
 # Userscripts: strict TypeScript check + Vitest suite (including two-way @grant AST gate)

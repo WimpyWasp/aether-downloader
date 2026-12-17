@@ -27,7 +27,7 @@ func Show(r *httpx.Request) *httpx.Response {
 		"writable":     d.Root != nil,
 		"archiveError": d.SiteArchiveError(),
 		"features":     []string{"plan", "jobs", "chunks", "actions", "templates", "sidecars"},
-		"caps":         map[string]bool{"ffmpeg": false, "hardlink": d.Root != nil, "push": false},
+		"caps":         map[string]bool{"ffmpeg": false, "hardlink": d.Root != nil && d.ArchiveHardlinks, "push": false},
 		"limits":       map[string]int{"chunkWorks": common.MaxWorksPerChunk, "bodyBytes": 256 << 10},
 		"defaults":     map[string]string{"template": p.DefaultTemplate, "skipScope": p.DefaultSkipScope},
 		"tokens":       p.TemplateTokens,

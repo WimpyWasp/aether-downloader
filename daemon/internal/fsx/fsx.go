@@ -3,9 +3,12 @@
 // (symlinks, "..", absolute paths are all refused by the kernel-side walk).
 //
 // Media is published in two phases: bytes stream into an exclusive sibling
-// temp file, the caller commits a "prepared" row, then PublishNew links the
-// temp to its final name. Link fails with EEXIST instead of overwriting, so a
-// file that appeared in the meantime is never clobbered. Owned sidecars are
+// temp file, the caller commits a "prepared" row, then PublishNew moves the
+// temp to its final name without ever replacing an existing file. On Windows
+// this is a handle-relative NT rename with ReplaceIfExists = 0 (works on NTFS
+// and exFAT, no hard links needed); other platforms hard-link temp to final
+// (EEXIST instead of overwrite) and remove temp. Either way a file that
+// appeared in the meantime is never clobbered. Owned sidecars are
 // replaced with Rename only after the on-disk digest matches the digest the
 // daemon recorded when it last wrote the file.
 package fsx
@@ -22,6 +25,8 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"unicode/utf16"
 
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/render"
 )
@@ -29,9 +34,10 @@ import (
 var (
 	// ErrExists means the final name is already taken by another file.
 	ErrExists = errors.New("destination exists")
-	// ErrLinkUnsupported means the archive volume cannot hard-link
-	// (FAT/exFAT, some network filesystems). v1 fails clearly instead of
-	// falling back to a path-based rename.
+	// ErrLinkUnsupported means the non-Windows hard-link publish path hit a
+	// filesystem that cannot hard-link. It fails clearly instead of falling
+	// back to a path-based rename. Windows publishes via a no-replace rename
+	// and never returns it.
 	ErrLinkUnsupported = errors.New("archive volume does not support hard links")
 	// ErrExternalEdit means a sidecar on disk no longer matches the digest the
 	// daemon recorded, so it was changed by someone else.
@@ -157,25 +163,73 @@ func Exists(root *os.Root, rel string) (bool, error) {
 	return false, err
 }
 
-// PublishNew links temp to final without ever replacing an existing final,
-// then removes temp. On ErrExists the temp is left for the caller to decide.
+// PublishNew moves temp to its sibling final name without ever replacing an
+// existing final. On ErrExists the temp is left for the caller to decide.
+// temp and final must share a parent directory.
 func PublishNew(root *os.Root, tempRel, finalRel string) error {
-	if err := root.Link(native(tempRel), native(finalRel)); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return ErrExists
-		}
-		if isLinkUnsupported(err) {
-			return fmt.Errorf("%w: %v", ErrLinkUnsupported, err)
-		}
-		return err
-	}
-	if err := root.Remove(native(tempRel)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
+	return publishNoReplace(root, tempRel, finalRel)
 }
 
-// ReplaceOwned publishes a sidecar. If final is absent it is linked like
+// leafOK reports whether name is a single, plain path component: non-empty,
+// not "." or "..", free of separators, ':' (NTFS streams) and NUL, and at
+// most 255 UTF-16 code units.
+func leafOK(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\:\x00") {
+		return false
+	}
+	return len(utf16.Encode([]rune(name))) <= 255
+}
+
+// checkPublishNames requires temp and final to be valid leaves in the same
+// slash-separated parent directory, and returns that directory and both leaves.
+func checkPublishNames(tempRel, finalRel string) (dir, tb, fb string, err error) {
+	if !fs.ValidPath(tempRel) || !fs.ValidPath(finalRel) {
+		return "", "", "", &os.LinkError{Op: "rename-noreplace", Old: tempRel, New: finalRel, Err: fs.ErrInvalid}
+	}
+	dir = path.Dir(tempRel)
+	if path.Dir(finalRel) != dir {
+		return "", "", "", &os.LinkError{Op: "rename-noreplace", Old: tempRel, New: finalRel, Err: errors.New("temp and final must be siblings")}
+	}
+	tb, fb = path.Base(tempRel), path.Base(finalRel)
+	if !leafOK(tb) || !leafOK(fb) || strings.ContainsAny(dir, "\\:\x00") {
+		return "", "", "", &os.LinkError{Op: "rename-noreplace", Old: tempRel, New: finalRel, Err: fs.ErrInvalid}
+	}
+	return dir, tb, fb, nil
+}
+
+// VolumeInfo describes the archive volume.
+type VolumeInfo struct {
+	Filesystem string // e.g. "NTFS", "exFAT"; "local" on non-Windows dev builds
+	Hardlinks  bool   // volume supports hard links (dupMode = "hardlink")
+}
+
+// Windows volume constants, duplicated here so classifyWindowsVolume stays
+// platform-neutral and testable on every OS.
+const (
+	driveFixed            = 3          // DRIVE_FIXED
+	fileSupportsHardLinks = 0x00400000 // FILE_SUPPORTS_HARD_LINKS
+)
+
+// classifyWindowsVolume accepts only local fixed NTFS or exFAT volumes.
+// Removable, remote, FAT32 and ReFS volumes are rejected. Hard links are
+// reported only for NTFS volumes that advertise FILE_SUPPORTS_HARD_LINKS.
+func classifyWindowsVolume(driveType uint32, fsName string, flags uint32) (VolumeInfo, error) {
+	if driveType != driveFixed {
+		return VolumeInfo{}, fmt.Errorf("not a local fixed drive (type %d)", driveType)
+	}
+	switch {
+	case strings.EqualFold(fsName, "NTFS"):
+		return VolumeInfo{Filesystem: "NTFS", Hardlinks: flags&fileSupportsHardLinks != 0}, nil
+	case strings.EqualFold(fsName, "exFAT"):
+		return VolumeInfo{Filesystem: "exFAT"}, nil
+	}
+	return VolumeInfo{Filesystem: fsName}, fmt.Errorf("filesystem %s is not supported (local fixed NTFS or exFAT required)", fsName)
+}
+
+// ReplaceOwned publishes a sidecar. If final is absent it is published like
 // media. If present, it is replaced only when its digest equals priorSHA (the
 // digest the daemon recorded); otherwise ErrExternalEdit. When final already
 // holds exactly the new bytes, temp is dropped and nothing changes.
@@ -207,7 +261,7 @@ type Outcome int
 const (
 	// Adopted: final already holds the expected bytes; temp removed.
 	Adopted Outcome = iota
-	// Published: final was absent and the verified temp was linked into place.
+	// Published: final was absent and the verified temp was published into place.
 	Published
 	// Requeue: neither final nor a valid temp exists; download again.
 	Requeue

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ func (p *prober) check(name string, err error, detail string) {
 
 func (p *prober) info(name, detail string) { fmt.Fprintf(p.out, "INFO  %-34s %s\n", name, detail) }
 
-// cmdProbe runs the local D0 checks: archive volume + os.Root link/remove
+// cmdProbe runs the local D0 checks: archive volume + os.Root publish/remove
 // semantics, path validation (ADS, reserved names), single-instance lock and
 // re-wake, and optionally real CDN pulls (--live-cdn).
 func cmdProbe(args []string, stdout io.Writer) int {
@@ -82,46 +83,181 @@ func probeFS(p *prober, dir string) {
 		p.check("archive dir", err, "")
 		return
 	}
-	fsName, err := fsx.CheckVolume(dir)
-	p.check("archive volume (Windows: local NTFS)", err, fsName+" @ "+dir)
-	sub := filepath.Join(dir, ".aether-probe-"+strconv.Itoa(os.Getpid()))
-	if err := os.MkdirAll(sub, 0o755); err != nil {
+	vol, err := fsx.CheckVolume(dir)
+	p.check("archive volume (Windows: local fixed NTFS/exFAT)", err, fmt.Sprintf("%s (hardlinks=%v) @ %s", vol.Filesystem, vol.Hardlinks, dir))
+	sub, err := os.MkdirTemp(dir, ".aether-probe-*")
+	if err != nil {
 		p.check("probe dir", err, "")
 		return
 	}
-	defer os.RemoveAll(sub)
 	root, err := os.OpenRoot(sub)
 	p.check("os.OpenRoot", err, sub)
 	if err != nil {
+		if rerr := os.RemoveAll(sub); rerr != nil {
+			p.check("probe dir cleanup", rerr, "")
+		}
 		return
 	}
-	defer root.Close()
+	defer func() {
+		root.Close()
+		if rerr := os.RemoveAll(sub); rerr != nil {
+			p.check("probe dir cleanup", rerr, "")
+		}
+	}()
+	hex256 := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
 	tmp := fsx.TempPath("a/b/1.png", 1)
 	_, err = fsx.WriteTemp(root, tmp, []byte("first"))
 	p.check("root.MkdirAll + exclusive temp", err, tmp)
-	err = fsx.PublishNew(root, tmp, "a/b/1.png")
-	p.check("root.Link + root.Remove publish", err, "a/b/1.png")
-	fsx.WriteTemp(root, tmp, []byte("second"))
-	err = fsx.PublishNew(root, tmp, "a/b/1.png")
-	if errors.Is(err, fsx.ErrExists) {
-		p.check("non-clobbering collision (EEXIST)", nil, "existing file kept")
-	} else {
-		p.check("non-clobbering collision (EEXIST)", fmt.Errorf("want ErrExists, got %v", err), "")
+	if err == nil {
+		err = fsx.PublishNew(root, tmp, "a/b/1.png")
+		if err == nil {
+			ok, eerr := fsx.Exists(root, tmp)
+			if eerr != nil {
+				err = eerr
+			} else if ok {
+				err = errors.New("temp still present after publish")
+			}
+		}
+		p.check("non-clobbering publish", err, "a/b/1.png")
 	}
-	b, _ := root.ReadFile(filepath.FromSlash("a/b/1.png"))
-	if string(b) != "first" {
-		p.check("collision kept original bytes", fmt.Errorf("got %q", b), "")
-	}
-	_ = fsx.RemoveTemp(root, tmp)
 
-	fsx.WriteTemp(root, tmp, []byte("v1"))
-	h1 := sha256.Sum256([]byte("v1"))
-	h2 := sha256.Sum256([]byte("v2"))
-	_ = fsx.ReplaceOwned(root, tmp, "a/b/1-meta.toml", "", hex.EncodeToString(h1[:]))
-	fsx.WriteTemp(root, tmp, []byte("v2"))
-	err = fsx.ReplaceOwned(root, tmp, "a/b/1-meta.toml", hex.EncodeToString(h1[:]), hex.EncodeToString(h2[:]))
-	p.check("owned sidecar root.Rename replace", err, "digest-verified")
+	if _, err := fsx.WriteTemp(root, tmp, []byte("second")); err != nil {
+		p.check("collision temp", err, "")
+	} else {
+		err = fsx.PublishNew(root, tmp, "a/b/1.png")
+		if errors.Is(err, fsx.ErrExists) {
+			p.check("non-clobbering collision (EEXIST)", nil, "existing file kept")
+		} else {
+			p.check("non-clobbering collision (EEXIST)", fmt.Errorf("want ErrExists, got %v", err), "")
+		}
+		b, rerr := root.ReadFile(filepath.FromSlash("a/b/1.png"))
+		ok, eerr := fsx.Exists(root, tmp)
+		switch {
+		case rerr != nil:
+			p.check("collision kept original + temp", fmt.Errorf("read final: %w", rerr), "")
+		case string(b) != "first":
+			p.check("collision kept original + temp", fmt.Errorf("final now %q", string(b)), "")
+		case eerr != nil:
+			p.check("collision kept original + temp", fmt.Errorf("stat temp: %w", eerr), "")
+		case !ok:
+			p.check("collision kept original + temp", errors.New("temp was consumed"), "")
+		default:
+			p.check("collision kept original + temp", nil, "final bytes intact, temp preserved")
+		}
+	}
+
+	// Case-only collision: NTFS/exFAT are case-insensitive, so 1.PNG must
+	// collide with 1.png instead of replacing it.
+	if _, err := fsx.WriteTemp(root, tmp, []byte("case")); err != nil {
+		p.check("case-only collision (1.PNG vs 1.png)", err, "")
+	} else {
+		err = fsx.PublishNew(root, tmp, "a/b/1.PNG")
+		if runtime.GOOS == "windows" {
+			b, rerr := root.ReadFile(filepath.FromSlash("a/b/1.png"))
+			ok, eerr := fsx.Exists(root, tmp)
+			switch {
+			case !errors.Is(err, fsx.ErrExists):
+				p.check("case-only collision (1.PNG vs 1.png)", fmt.Errorf("want ErrExists, got %v", err), "")
+			case rerr != nil:
+				p.check("case-only collision (1.PNG vs 1.png)", fmt.Errorf("read final: %w", rerr), "")
+			case string(b) != "first":
+				p.check("case-only collision (1.PNG vs 1.png)", fmt.Errorf("final now %q", string(b)), "")
+			case eerr != nil:
+				p.check("case-only collision (1.PNG vs 1.png)", fmt.Errorf("stat temp: %w", eerr), "")
+			case !ok:
+				p.check("case-only collision (1.PNG vs 1.png)", errors.New("temp was consumed"), "")
+			default:
+				p.check("case-only collision (1.PNG vs 1.png)", nil, "ErrExists, final & temp preserved")
+			}
+		} else {
+			p.info("case-only collision (1.PNG vs 1.png)", fmt.Sprintf("non-Windows: %v", err))
+			_ = root.Remove(filepath.FromSlash("a/b/1.PNG"))
+		}
+	}
+	if rerr := fsx.RemoveTemp(root, tmp); rerr != nil {
+		p.check("collision temp cleanup", rerr, "")
+	}
+
+	h1, h2 := hex256([]byte("v1")), hex256([]byte("v2"))
+	if _, err := fsx.WriteTemp(root, tmp, []byte("v1")); err != nil {
+		p.check("owned sidecar create", err, "")
+	} else if err := fsx.ReplaceOwned(root, tmp, "a/b/1-meta.toml", "", h1); err != nil {
+		p.check("owned sidecar create", err, "")
+	} else if _, err := fsx.WriteTemp(root, tmp, []byte("v2")); err != nil {
+		p.check("owned sidecar root.Rename replace", err, "")
+	} else {
+		err = fsx.ReplaceOwned(root, tmp, "a/b/1-meta.toml", h1, h2)
+		if err == nil {
+			b, rerr := root.ReadFile(filepath.FromSlash("a/b/1-meta.toml"))
+			if rerr != nil {
+				err = rerr
+			} else if string(b) != "v2" {
+				err = fmt.Errorf("final holds %q", string(b))
+			}
+		}
+		p.check("owned sidecar root.Rename replace", err, "digest-verified")
+	}
+
+	data := []byte("payload")
+	want := fsx.Digest{Length: int64(len(data)), SHA256: hex256(data)}
+	rt := fsx.TempPath("r/1.png", 3)
+	if _, err := fsx.WriteTemp(root, rt, data); err != nil {
+		p.check("reconcile publish (final absent)", err, "")
+	} else {
+		o, err := fsx.Reconcile(root, rt, "r/1.png", want)
+		if err == nil && o != fsx.Published {
+			err = fmt.Errorf("got %v", o)
+		}
+		p.check("reconcile publish (final absent)", err, "published")
+		if err == nil {
+			var adoptErr error
+			if _, werr := fsx.WriteTemp(root, rt, data); werr != nil {
+				adoptErr = werr
+			} else {
+				ao, rerr := fsx.Reconcile(root, rt, "r/1.png", want)
+				if rerr != nil {
+					adoptErr = rerr
+				} else if ok, eerr := fsx.Exists(root, rt); eerr != nil {
+					adoptErr = eerr
+				} else if ao != fsx.Adopted || ok {
+					adoptErr = fmt.Errorf("got %v (temp present=%v)", ao, ok)
+				}
+			}
+			p.check("reconcile adopt (final matches)", adoptErr, "adopted")
+		}
+	}
+
+	if err := root.WriteFile("rm.txt", []byte("x"), 0o644); err != nil {
+		p.check("root.Remove existing file", err, "")
+	} else {
+		err = root.Remove("rm.txt")
+		if err == nil {
+			ok, eerr := fsx.Exists(root, "rm.txt")
+			if eerr != nil {
+				err = eerr
+			} else if ok {
+				err = errors.New("still present")
+			}
+		}
+		p.check("root.Remove existing file", err, "rm.txt")
+	}
+
+	if werr := root.WriteFile("link-src.txt", []byte("x"), 0o644); werr != nil {
+		p.info("root.Link (hardlink dupMode)", "skipped: "+werr.Error())
+	} else {
+		if lerr := root.Link("link-src.txt", "link-dst.txt"); lerr == nil {
+			p.info("root.Link (hardlink dupMode)", "supported on this volume")
+			if rerr := root.Remove("link-dst.txt"); rerr != nil {
+				p.check("root.Link cleanup", rerr, "")
+			}
+		} else {
+			p.info("root.Link (hardlink dupMode)", "not available: "+lerr.Error())
+		}
+		if rerr := root.Remove("link-src.txt"); rerr != nil {
+			p.check("root.Link source cleanup", rerr, "")
+		}
+	}
 
 	deep := strings.Repeat("d123456789/", 24) + "deep.png"
 	_, err = fsx.WriteTemp(root, fsx.TempPath(deep, 2), []byte("x"))

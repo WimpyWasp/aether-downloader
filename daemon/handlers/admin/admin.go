@@ -41,11 +41,14 @@ func Status(r *httpx.Request) *httpx.Response {
 		"idleTimeout": d.Config.IdleTimeout,
 		"rev":         d.Rev.Current(),
 	}
-	// Root/ArchiveCode/ArchiveErr are written during cold start and published
-	// by SetReady; read them only after observing readiness.
+	// Root/ArchiveCode/ArchiveErr/ArchiveFS/ArchiveHardlinks are written during
+	// cold start and published by SetReady; read them only after observing readiness.
 	if d.Ready() {
 		body["archiveCode"] = d.ArchiveCode
 		body["archiveErr"] = d.ArchiveErr
+		body["archiveFS"] = d.ArchiveFS
+		body["hardlinks"] = d.ArchiveHardlinks
+		body["dupModeEffective"] = "copy" // hardlink dedup is not implemented yet
 	}
 	if d.Ready() && !draining {
 		busy, err := d.Store.HasRunnableWork(r.Context())

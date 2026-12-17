@@ -6,12 +6,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
+// openRoot opens a fresh scratch root. Set AETHER_FSX_TEST_DIR to run the
+// suite on a specific volume (e.g. an exFAT drive); otherwise t.TempDir().
 func openRoot(t *testing.T) (*os.Root, string) {
 	t.Helper()
 	dir := t.TempDir()
+	if base := os.Getenv("AETHER_FSX_TEST_DIR"); base != "" {
+		d, err := os.MkdirTemp(base, "fsx-test-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(d) })
+		dir = d
+	}
 	r, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +121,8 @@ func TestReconcileBothSidesOfPublish(t *testing.T) {
 
 	// 1. crash after link, before temp removal / saved commit: final matches
 	WriteTemp(r, TempPath("x/1.png", 1), data)
-	os.Link(filepath.Join(dir, "x/.aether-1.part"), filepath.Join(dir, "x/1.png"))
+	// (a copy stands in for the link so this also runs on exFAT)
+	os.WriteFile(filepath.Join(dir, "x/1.png"), data, 0o644)
 	if o, err := Reconcile(r, TempPath("x/1.png", 1), "x/1.png", want); err != nil || o != Adopted {
 		t.Fatalf("adopt: %v %v", o, err)
 	}
@@ -155,5 +167,115 @@ func TestRemoveTempOnlyOwned(t *testing.T) {
 	}
 	if err := RemoveTemp(r, ".aether-9.part"); err != nil {
 		t.Fatal("absent temp should be fine:", err)
+	}
+}
+
+func TestPublishNewKeepsTempOnExists(t *testing.T) {
+	r, dir := openRoot(t)
+	if err := os.WriteFile(filepath.Join(dir, "taken.png"), []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tmp := TempPath("taken.png", 3)
+	if _, err := WriteTemp(r, tmp, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishNew(r, tmp, "taken.png"); !errors.Is(err, ErrExists) {
+		t.Fatalf("want ErrExists, got %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "taken.png")); string(b) != "orig" {
+		t.Fatalf("clobbered: %q", b)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, tmp)); err != nil || string(b) != "new" {
+		t.Fatalf("temp not preserved: %q %v", b, err)
+	}
+}
+
+func TestPublishNewRejectsBadNames(t *testing.T) {
+	r, dir := openRoot(t)
+	tmp := TempPath("a/1.png", 4)
+	if _, err := WriteTemp(r, tmp, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(dir, "b"), 0o755)
+	for _, final := range []string{
+		"b/1.png",                       // different parent
+		"1.png",                         // different parent (root)
+		"a/c/1.png",                     // deeper
+		"a/../b/1.png",                  // traversal
+		"a/sub/../1.png",                // same-parent non-canonical traversal
+		"a/",                            // trailing slash
+		"a//1.png",                      // empty path element
+		"/a/1.png",                      // leading slash
+		"./a/1.png",                     // leading dot segment
+		"a/1.png:evil",                  // NTFS stream
+		"a/" + strings.Repeat("x", 256), // leaf too long
+		"a/x\\y.png",                    // backslash in leaf
+		"a/.",
+		"a/..",
+	} {
+		if err := PublishNew(r, tmp, final); err == nil || errors.Is(err, ErrExists) {
+			t.Errorf("%q: want rejection, got %v", final, err)
+		}
+	}
+	if err := PublishNew(r, "a/sub/../.aether-4.part", "a/1.png"); err == nil || errors.Is(err, ErrExists) {
+		t.Errorf("non-canonical temp: want rejection, got %v", err)
+	}
+	if ok, _ := Exists(r, tmp); !ok {
+		t.Fatal("temp consumed by a rejected publish")
+	}
+	if err := PublishNew(r, tmp, "a/1.png"); err != nil {
+		t.Fatalf("valid sibling publish after rejections: %v", err)
+	}
+}
+
+func TestPublishNewDeepPath(t *testing.T) {
+	r, dir := openRoot(t)
+	deep := strings.Repeat("d123456789/", 24) + "deep.png"
+	tmp := TempPath(deep, 5)
+	if _, err := WriteTemp(r, tmp, []byte("deep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishNew(r, tmp, deep); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := Exists(r, tmp); ok {
+		t.Fatal("temp not removed")
+	}
+	if ok, _ := Exists(r, deep); !ok {
+		t.Fatalf("deep final missing (%d chars below %s)", len(deep), dir)
+	}
+}
+
+func TestClassifyWindowsVolume(t *testing.T) {
+	const (
+		removable = 2
+		remote    = 4
+	)
+	for _, c := range []struct {
+		name      string
+		drive     uint32
+		fs        string
+		flags     uint32
+		ok        bool
+		hardlinks bool
+	}{
+		{"ntfs fixed hardlinks", driveFixed, "NTFS", fileSupportsHardLinks, true, true},
+		{"ntfs fixed no flag", driveFixed, "ntfs", 0, true, false},
+		{"exfat fixed", driveFixed, "exFAT", fileSupportsHardLinks, true, false},
+		{"exfat fixed lower", driveFixed, "EXFAT", 0, true, false},
+		{"ntfs removable", removable, "NTFS", fileSupportsHardLinks, false, false},
+		{"exfat removable", removable, "exFAT", 0, false, false},
+		{"ntfs remote", remote, "NTFS", fileSupportsHardLinks, false, false},
+		{"fat32 fixed", driveFixed, "FAT32", 0, false, false},
+		{"refs fixed", driveFixed, "ReFS", fileSupportsHardLinks, false, false},
+	} {
+		v, err := classifyWindowsVolume(c.drive, c.fs, c.flags)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: ok=%v err=%v", c.name, c.ok, err)
+			continue
+		}
+		if c.ok && v.Hardlinks != c.hardlinks {
+			t.Errorf("%s: hardlinks=%v want %v", c.name, v.Hardlinks, c.hardlinks)
+		}
 	}
 }

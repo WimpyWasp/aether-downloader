@@ -45,7 +45,11 @@ type Deps struct {
 	Root        *os.Root // nil when archive is not configured/usable
 	ArchiveCode string   // stable, site-safe reason Root is nil (Archive* constants)
 	ArchiveErr  string   // full local diagnostic (may hold absolute paths): admin/logs only
-	Queue       Queue
+	// ArchiveFS is the archive volume's filesystem ("NTFS", "exFAT", ...):
+	// admin/logs only, never sent to site callers.
+	ArchiveFS        string
+	ArchiveHardlinks bool // archive volume supports hard links
+	Queue            Queue
 }
 
 // Stable archive error codes. These are the only archive diagnostics site

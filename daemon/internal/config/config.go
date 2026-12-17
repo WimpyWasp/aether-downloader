@@ -85,7 +85,8 @@ func (c *Config) normalize() error {
 }
 
 // ValidateArchiveRoot enforces a local absolute directory path. Network
-// shares are refused (v1 publishes via NTFS hard links on a local volume).
+// shares are refused; on Windows the volume must also be a local fixed NTFS
+// or exFAT drive (checked by fsx.CheckVolume when the archive opens).
 func ValidateArchiveRoot(p string) error {
 	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
 		return fmt.Errorf("config: archiveRoot %q: network (UNC) paths are not supported", p)

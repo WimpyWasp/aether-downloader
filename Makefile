@@ -62,7 +62,8 @@ daemon-test:
 	cd $(DAEMON_DIR) && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 
 # Run the unit tests as a native Windows binary via WSL interop (real NTFS,
-# CreateMutexW, os.Root on Windows). Test temp dirs land in %TEMP%.
+# CreateMutexW, os.Root on Windows). Test temp dirs land in %TEMP%; set
+# AETHER_FSX_TEST_DIR (Windows env, e.g. via WSLENV) to run fsx on exFAT.
 daemon-test-win:
 	@test -n "$(WIN_AETHER)" || { echo "error: could not resolve Windows %LOCALAPPDATA% (run from WSL with Windows interop enabled)"; exit 1; }
 	cd $(DAEMON_DIR) && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o ../$(DAEMON_OUT)/fsx.test.exe ./internal/fsx
@@ -70,7 +71,7 @@ daemon-test-win:
 	cd $(DAEMON_DIR) && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o ../$(DAEMON_OUT)/render.test.exe ./internal/render
 	@mkdir -p "$(WIN_AETHER)/test"
 	cp $(DAEMON_OUT)/*.test.exe "$(WIN_AETHER)/test/"
-	cd "$(WIN_AETHER)/test" && ./fsx.test.exe -test.v && ./lock.test.exe -test.v && ./render.test.exe -test.v
+	cd "$(WIN_AETHER)/test" && for t in fsx lock render; do timeout 180 ./$$t.test.exe -test.v -test.timeout 120s </dev/null || exit 1; done
 
 # Drain the running daemon, swap binaries (keeping .old.exe), verify.
 daemon-deploy: daemon-build
@@ -87,5 +88,5 @@ daemon-deploy: daemon-build
 	"$(WIN_AETHER)/aetherd.exe" install
 	@echo ""
 	@echo "Deployed to: $(WIN_AETHER)"
-	@echo "First-time setup (choose a local fixed NTFS folder):"
+	@echo "First-time setup (choose a local fixed NTFS or exFAT folder):"
 	@printf '%s\n' "  \"$(WIN_AETHER)/aetherd.exe\" install --archive 'C:\ArtArchive'"

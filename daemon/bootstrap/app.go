@@ -223,10 +223,16 @@ func (a *App) initState(ctx context.Context) error {
 	d.Tokens.SetSiteTokens(toks)
 	d.Store = st
 
-	root, code, why := OpenArchive(d.Config.ArchiveRoot)
+	root, vol, code, why := OpenArchive(d.Config.ArchiveRoot)
 	d.Root, d.ArchiveCode, d.ArchiveErr = root, code, why
+	d.ArchiveFS, d.ArchiveHardlinks = vol.Filesystem, vol.Hardlinks
 	if why != "" {
 		d.Logger.Warn("archive unavailable", "code", code, "reason", why)
+	} else if root != nil {
+		d.Logger.Info("archive opened", "fs", vol.Filesystem, "hardlinks", vol.Hardlinks)
+	}
+	if root != nil && d.Config.DupMode == "hardlink" && !vol.Hardlinks {
+		d.Logger.Warn("archive volume does not support hard links; duplicates will use copy mode", "fs", vol.Filesystem)
 	}
 	rep, err := jobs.Recover(ctx, d)
 	if err != nil {
@@ -246,24 +252,25 @@ func (a *App) initState(ctx context.Context) error {
 // It returns a stable site-safe code plus a local diagnostic instead of an
 // error so the daemon still serves (capabilities reports writable:false)
 // when the archive is misconfigured. Only the code ever reaches a site.
-func OpenArchive(dir string) (root *os.Root, code, detail string) {
+func OpenArchive(dir string) (root *os.Root, vol fsx.VolumeInfo, code, detail string) {
 	if dir == "" {
-		return nil, app.ArchiveNotConfigured, "archiveRoot is not set in config.toml"
+		return nil, vol, app.ArchiveNotConfigured, "archiveRoot is not set in config.toml"
 	}
 	if err := config.ValidateArchiveRoot(dir); err != nil {
-		return nil, app.ArchiveNotConfigured, err.Error()
+		return nil, vol, app.ArchiveNotConfigured, err.Error()
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, app.ArchiveMissing, "create archiveRoot: " + err.Error()
+		return nil, vol, app.ArchiveMissing, "create archiveRoot: " + err.Error()
 	}
-	if _, err := fsx.CheckVolume(dir); err != nil {
-		return nil, app.ArchiveUnsupportedVolume, err.Error()
+	vol, err := fsx.CheckVolume(dir)
+	if err != nil {
+		return nil, vol, app.ArchiveUnsupportedVolume, err.Error()
 	}
 	r, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, app.ArchiveUnavailable, "open archiveRoot: " + err.Error()
+		return nil, vol, app.ArchiveUnavailable, "open archiveRoot: " + err.Error()
 	}
-	return r, "", ""
+	return r, vol, "", ""
 }
 
 func (a *App) idleLoop(ctx context.Context) {

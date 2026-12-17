@@ -11,40 +11,38 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func isLinkUnsupported(err error) bool {
-	return errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
-		errors.Is(err, windows.ERROR_NOT_SAME_DEVICE)
-}
-
-// CheckVolume requires archiveRoot to be on a local fixed NTFS volume: v1
-// publishes media strictly via hard links (os.Root.Link) and has no
-// path-based fallback. It returns the filesystem name.
-func CheckVolume(path string) (string, error) {
+// CheckVolume requires archiveRoot to be on a local fixed NTFS or exFAT
+// volume (see classifyWindowsVolume) and reports its filesystem name and
+// whether it supports hard links.
+func CheckVolume(path string) (VolumeInfo, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", err
+		return VolumeInfo{}, err
 	}
 	if strings.HasPrefix(abs, `\\`) {
-		return "", errors.New("UNC/network archive paths are not supported in v1")
+		return VolumeInfo{}, errors.New("UNC/network archive paths are not supported")
 	}
 	p, err := windows.UTF16PtrFromString(abs)
 	if err != nil {
-		return "", err
+		return VolumeInfo{}, err
 	}
 	vol := make([]uint16, windows.MAX_PATH+1)
 	if err := windows.GetVolumePathName(p, &vol[0], uint32(len(vol))); err != nil {
-		return "", fmt.Errorf("GetVolumePathName: %w", err)
+		return VolumeInfo{}, fmt.Errorf("GetVolumePathName: %w", err)
 	}
-	if t := windows.GetDriveType(&vol[0]); t != windows.DRIVE_FIXED {
-		return "", fmt.Errorf("archive volume %s is not a local fixed drive (type %d)", windows.UTF16ToString(vol), t)
+	t := windows.GetDriveType(&vol[0])
+	if t != windows.DRIVE_FIXED {
+		info, err := classifyWindowsVolume(t, "", 0)
+		return info, fmt.Errorf("archive volume %s: %w", windows.UTF16ToString(vol), err)
 	}
 	fsName := make([]uint16, windows.MAX_PATH+1)
-	if err := windows.GetVolumeInformation(&vol[0], nil, 0, nil, nil, nil, &fsName[0], uint32(len(fsName))); err != nil {
-		return "", fmt.Errorf("GetVolumeInformation: %w", err)
+	var flags uint32
+	if err := windows.GetVolumeInformation(&vol[0], nil, 0, nil, nil, &flags, &fsName[0], uint32(len(fsName))); err != nil {
+		return VolumeInfo{}, fmt.Errorf("GetVolumeInformation: %w", err)
 	}
-	name := windows.UTF16ToString(fsName)
-	if !strings.EqualFold(name, "NTFS") {
-		return name, fmt.Errorf("archive volume filesystem %s is not supported in v1 (NTFS required for non-clobbering hard-link publish)", name)
+	info, err := classifyWindowsVolume(t, windows.UTF16ToString(fsName), flags)
+	if err != nil {
+		return info, fmt.Errorf("archive volume %s: %w", windows.UTF16ToString(vol), err)
 	}
-	return name, nil
+	return info, nil
 }

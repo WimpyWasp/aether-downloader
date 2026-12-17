@@ -273,6 +273,15 @@ func TestEndToEnd(t *testing.T) {
 	if r.code != 200 || r.json["site"] != "pixiv" || r.json["writable"] != true || strings.Contains(r.body, h.archive) {
 		t.Fatalf("capabilities: %s", r.body)
 	}
+	caps, _ := r.json["caps"].(map[string]any)
+	if _, leaked := r.json["archiveFS"]; leaked || caps["hardlink"] != h.a.Deps.ArchiveHardlinks || strings.Contains(r.body, "archiveFS") {
+		t.Fatalf("capabilities hardlink/archiveFS: %s", r.body)
+	}
+	r = h.req("GET", "/v1/admin/status", h.admin, "")
+	if r.code != 200 || r.json["archiveFS"] != h.a.Deps.ArchiveFS || h.a.Deps.ArchiveFS == "" ||
+		r.json["hardlinks"] != h.a.Deps.ArchiveHardlinks || r.json["dupModeEffective"] != "copy" {
+		t.Fatalf("admin status archive volume: %s", r.body)
+	}
 
 	// ---- Zerochan collection job
 	jobBody := mustJSON(models.JobRequest{Site: "zerochan", Kind: models.KindCollection, Source: json.RawMessage(`{"label":"tag: Hatsune Miku"}`)})
