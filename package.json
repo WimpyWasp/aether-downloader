@@ -1,0 +1,30 @@
+{
+  "name": "aether-downloader",
+  "version": "1.0.0",
+  "description": "Unified Pixiv & Zerochan image downloader extension for Firefox and Chrome",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node build.js --watch",
+    "build": "node build.js",
+    "package": "npm run build && npm run package:firefox && npm run package:chrome",
+    "package:firefox": "web-ext build -s dist/firefox -a artifacts --overwrite-dest --filename aether-downloader.xpi",
+    "package:chrome": "web-ext build -s dist/chrome -a artifacts --overwrite-dest --filename aether-downloader-chrome.zip",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:userscripts": "node build-userscripts.js",
+    "dev:userscripts": "node build-userscripts.js --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.8",
+    "@types/node": "^25.9.13",
+    "@types/tampermonkey": "^5.5.0",
+    "acorn": "^8.19.2",
+    "happy-dom": "^21.0.4",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^7.0.2",
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2",
+    "web-ext": "^8.4.0"
+  }
+}

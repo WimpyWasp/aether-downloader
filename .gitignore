@@ -1,0 +1,6 @@
+dist/*
+artifacts/*
+
+node_modules/*
+dist-daemon/
+dist-userscripts/

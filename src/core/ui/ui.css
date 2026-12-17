@@ -1,0 +1,438 @@
+/* AetherDownloader userscript UI. Lives ONLY inside the closed ShadowRoot
+   (imported with ?inline into a <style> there), so nothing leaks into the
+   host page. Palette, surfaces, shadows and keyframes ported from the MV3
+   Tailwind theme (src/styles/input.css) without Tailwind/Preflight. */
+
+:host {
+  all: initial;
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: 2147483647;
+
+  --aether-50: oklch(0.97 0.01 280);
+  --aether-100: oklch(0.93 0.03 280);
+  --aether-200: oklch(0.86 0.06 280);
+  --aether-300: oklch(0.76 0.1 280);
+  --aether-400: oklch(0.65 0.16 280);
+  --aether-500: oklch(0.55 0.2 280);
+  --aether-600: oklch(0.47 0.22 280);
+  --aether-700: oklch(0.4 0.2 280);
+  --aether-800: oklch(0.33 0.16 280);
+  --aether-900: oklch(0.27 0.12 280);
+  --surface-glass: oklch(0.15 0.02 280 / 0.78);
+  --surface-glass-hover: oklch(0.2 0.03 280 / 0.85);
+  --surface-overlay: oklch(0.1 0.01 280 / 0.9);
+  --accent-green: oklch(0.72 0.19 155);
+  --accent-amber: oklch(0.8 0.16 80);
+  --accent-red: oklch(0.65 0.22 25);
+  --shadow-glass: 0 8px 32px oklch(0 0 0 / 0.3);
+  --shadow-fab: 0 4px 20px oklch(0.55 0.2 280 / 0.4);
+  --radius: 12px;
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+.layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  font: 13px/1.4 var(--font);
+  color: var(--aether-50);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* ─── Buttons ─────────────────────────────────────────────── */
+
+button,
+.btn {
+  pointer-events: auto;
+  font: inherit;
+  color: var(--aether-50);
+  background: var(--surface-glass);
+  border: 1px solid oklch(1 0 0 / 0.12);
+  border-radius: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
+}
+button:hover {
+  background: var(--surface-glass-hover);
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--aether-300);
+  outline-offset: 2px;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.btn-primary {
+  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));
+  border-color: transparent;
+}
+.btn-primary:hover {
+  background: linear-gradient(135deg, var(--aether-500), var(--aether-600));
+}
+.btn-danger {
+  color: var(--accent-red);
+}
+
+/* ─── Floating thumbnail button ───────────────────────────── */
+
+.thumb-btn {
+  position: fixed;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  font-size: 15px;
+  line-height: 30px;
+  text-align: center;
+  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));
+  box-shadow: 0 2px 8px oklch(0 0 0 / 0.45);
+  animation: scale-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.thumb-btn[hidden] {
+  display: none;
+}
+
+/* ─── FAB ─────────────────────────────────────────────────── */
+
+.fab {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 999px;
+  font-weight: 600;
+  background: linear-gradient(135deg, var(--aether-500), var(--aether-700));
+  box-shadow: var(--shadow-fab);
+  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.fab[data-busy] {
+  opacity: 0.7;
+}
+.fab.with-hud {
+  bottom: 168px;
+}
+
+/* ─── HUD ─────────────────────────────────────────────────── */
+
+.hud {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  width: 320px;
+  padding: 12px 14px;
+  pointer-events: auto;
+  border-radius: var(--radius);
+  background: var(--surface-overlay);
+  border: 1px solid oklch(1 0 0 / 0.1);
+  box-shadow: var(--shadow-glass);
+  backdrop-filter: blur(12px);
+  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.hud-title {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.hud-counters {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  text-align: center;
+  margin: 6px 0;
+}
+.hud-counters b {
+  display: block;
+  font-size: 16px;
+}
+.hud-counters span {
+  font-size: 11px;
+  color: var(--aether-200);
+}
+.hud-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: oklch(1 0 0 / 0.1);
+  overflow: hidden;
+}
+.hud-bar > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, var(--aether-400), var(--accent-green));
+  transition: width 0.3s ease;
+}
+.hud-note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--aether-200);
+}
+.hud-note.ok {
+  color: var(--accent-green);
+}
+.hud-note.warn {
+  color: var(--accent-amber);
+}
+.hud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.hud-actions button {
+  font-size: 12px;
+  padding: 3px 8px;
+}
+
+/* ─── Toasts (top-right; never overlaps FAB/HUD) ──────────── */
+
+.toasts {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 360px;
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-overlay);
+  border-left: 3px solid var(--aether-400);
+  box-shadow: var(--shadow-glass);
+  animation: toast-in 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.toast.success {
+  border-left-color: var(--accent-green);
+}
+.toast.error {
+  border-left-color: var(--accent-red);
+}
+.toast.warn {
+  border-left-color: var(--accent-amber);
+}
+.toast.leaving {
+  animation: toast-out 0.3s ease-in forwards;
+}
+
+/* ─── Modal ───────────────────────────────────────────────── */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: oklch(0 0 0 / 0.55);
+  animation: fade-in 0.2s ease-out;
+}
+.modal {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  overflow: auto;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: var(--surface-overlay);
+  border: 1px solid oklch(1 0 0 / 0.12);
+  box-shadow: var(--shadow-glass);
+  animation: scale-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.modal h2 {
+  margin: 0 0 12px;
+  font-size: 16px;
+}
+.modal p {
+  margin: 6px 0;
+}
+.modal code,
+.modal pre {
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+  background: oklch(0 0 0 / 0.35);
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+.modal pre {
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow: auto;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+}
+.field.row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.field label {
+  font-size: 12px;
+  color: var(--aether-200);
+}
+input,
+select {
+  pointer-events: auto;
+  font: inherit;
+  color: var(--aether-50);
+  background: oklch(0 0 0 / 0.35);
+  border: 1px solid oklch(1 0 0 / 0.15);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+}
+.hint {
+  font-size: 12px;
+  color: var(--aether-300);
+}
+.error-text {
+  color: var(--accent-red);
+}
+.state-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--aether-800);
+}
+.state-pill[data-state='ready'] {
+  background: oklch(0.45 0.12 155);
+}
+.state-pill[data-state='auth_error'],
+.state-pill[data-state='unreachable'],
+.state-pill[data-state='version_mismatch'] {
+  background: oklch(0.45 0.15 25);
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* ─── Hover preview ───────────────────────────────────────── */
+
+.preview {
+  position: fixed;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--surface-overlay);
+  border: 1px solid oklch(1 0 0 / 0.1);
+  box-shadow: var(--shadow-glass);
+  animation: fade-in 0.2s ease-out;
+}
+.preview[hidden] {
+  display: none;
+}
+.preview img {
+  display: block;
+  object-fit: contain;
+}
+.preview-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 3px 10px;
+  font-size: 12px;
+  text-align: center;
+  background: oklch(0 0 0 / 0.6);
+}
+
+/* ─── Keyframes ───────────────────────────────────────────── */
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
