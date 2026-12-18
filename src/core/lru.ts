@@ -1,4 +1,7 @@
-/** Small bounded LRU map (Map insertion order = recency). */
+/**
+ * Small bounded LRU map (Map insertion order = recency). `undefined` values
+ * read as a miss: store an explicit `null` for a cached negative.
+ */
 export class LRU<K, V> {
   private readonly map = new Map<K, V>();
   constructor(readonly capacity: number) {}
@@ -36,5 +39,9 @@ export class LRU<K, V> {
 
   delete(key: K): void {
     this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
   }
 }

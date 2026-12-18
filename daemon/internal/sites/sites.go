@@ -23,6 +23,9 @@ var ErrURLNotAllowed = errors.New("url not allowed for site")
 // ErrInvalidWork is returned for malformed work facts.
 var ErrInvalidWork = errors.New("invalid work")
 
+// MaxPixivPageCount bounds PixivMeta.PageCount.
+const MaxPixivPageCount = 500
+
 // Sidecar is a daemon-rendered file attached to a work.
 type Sidecar struct {
 	Role     string
@@ -329,6 +332,11 @@ func Pixiv() *Policy {
 				if isZipURL(o.URL) {
 					zips++
 				}
+			}
+			// Bounded before the ugoira return so no work type bypasses it:
+			// the works lookup reads pageCount as the expected total.
+			if m.PageCount < 0 || m.PageCount > MaxPixivPageCount {
+				return fmt.Errorf("%w: pageCount %d", ErrInvalidWork, m.PageCount)
 			}
 			if m.Type == "ugoira" {
 				// An ugoira is exactly one frame ZIP plus its timing table.

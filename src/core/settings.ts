@@ -22,6 +22,8 @@ export interface UiSettings {
   /** Viewport percentages. */
   previewMaxHeight: number;
   previewMaxWidth: number;
+  /** "Already archived" thumbnail badges (sites that draw them). */
+  badgesEnabled: boolean;
 }
 
 export const BASE_DEFAULTS: UiSettings = {
@@ -33,6 +35,7 @@ export const BASE_DEFAULTS: UiSettings = {
   previewDelay: 400,
   previewMaxHeight: 85,
   previewMaxWidth: 50,
+  badgesEnabled: true,
 };
 
 function int(v: unknown, def: number, min: number, max: number): number {
@@ -53,6 +56,7 @@ export function normalizeSettings(raw: unknown, defaults: UiSettings): UiSetting
     previewDelay: int(r['previewDelay'], defaults.previewDelay, 0, 3000),
     previewMaxHeight: int(r['previewMaxHeight'], defaults.previewMaxHeight, 20, 100),
     previewMaxWidth: int(r['previewMaxWidth'], defaults.previewMaxWidth, 20, 100),
+    badgesEnabled: typeof r['badgesEnabled'] === 'boolean' ? r['badgesEnabled'] : defaults.badgesEnabled,
   };
 }
 

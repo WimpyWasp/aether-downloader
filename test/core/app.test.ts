@@ -49,17 +49,21 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('pairs from the GM menu without a page token field or synthetic activation', () => {
+it('pairs through the pairing card without a page token field or synthetic activation', () => {
   const prompt = vi.fn(() => '  new-token  ');
   vi.stubGlobal('prompt', prompt);
   app.start();
-  app.openPairing();
+  expect(gm.menu.mock.calls.map(([name]) => name)).toEqual(['Settings', 'Pair / wake daemon']);
+  gm.menu.mock.calls.find(([name]) => name === 'Pair / wake daemon')![1]();
   button('Set Token…')!.click();
   button('Clear Token')!.click();
   expect(app.client.paired).toBe(true);
   expect(prompt).not.toHaveBeenCalled();
-  gm.menu.mock.calls.find(([name]) => name === 'Pair Daemon Token…')![1]();
+  vi.spyOn(dom, 'isUserActivation').mockReturnValue(true);
+  button('Set Token…')!.click();
+  expect(prompt).toHaveBeenCalledTimes(1);
   expect(app.settings.get().daemonToken).toBe('new-token');
+  expect(app.client.ping).toHaveBeenLastCalledWith({ passive: true });
   app.openSettings();
   expect(app.root.shadow.querySelector('input[type=password]')).toBeNull();
   expect(app.root.layer.innerHTML).not.toContain('new-token');

@@ -51,7 +51,7 @@ export async function waitUntilReady(client: DaemonClient, opts: WakeOptions = {
   for (;;) {
     const left = deadline - now();
     if (left <= 0) break;
-    const s = await client.ping(Math.min(1500, Math.max(200, left)));
+    const s = await client.ping({ timeoutMs: Math.min(1500, Math.max(200, left)) });
     if (s === 'ready' || s === 'auth_error' || s === 'version_mismatch' || s === 'unpaired') return s;
     // sleeping (refused) → keep the "waking" label while the process launches
     client.setState(s === 'starting' ? 'starting' : 'waking');

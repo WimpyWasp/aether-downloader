@@ -1,16 +1,21 @@
 package routes_test
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/WimpyWasp/aether-downloader/daemon/database/migrations"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/app"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/config"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/sites"
+	"github.com/WimpyWasp/aether-downloader/daemon/internal/store"
 	"github.com/WimpyWasp/aether-downloader/daemon/models"
 	"github.com/WimpyWasp/aether-downloader/daemon/routes"
 )
@@ -112,5 +117,128 @@ func TestHostAndCORS(t *testing.T) {
 		if strings.HasPrefix(strings.ToLower(k), "access-control-") || strings.EqualFold(k, "Server") {
 			t.Errorf("header %s on ping", k)
 		}
+	}
+}
+
+// clockDeps returns deps with a 1-minute idle timeout on a fake clock.
+func clockDeps(t *testing.T) (*app.Deps, string, *time.Time) {
+	t.Helper()
+	d, _, site := coldDeps()
+	d.Life = app.NewLifecycle(time.Minute)
+	now := time.Unix(1_700_000_000, 0)
+	d.Life.Now = func() time.Time { return now }
+	d.Life.Touch()
+	d.Tokens.SetSiteTokens([]models.Token{{ID: 1, Site: "pixiv", Hash: app.HashToken(site)}})
+	return d, site, &now
+}
+
+func TestPassivePing(t *testing.T) {
+	// cold start: a passive ping is admitted and reports version and site
+	d, site, _ := clockDeps(t)
+	h := routes.Handler(d)
+	rec := call(h, "GET", "/v1/ping?passive=1", site)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ready":false`) ||
+		!strings.Contains(rec.Body.String(), `"version":"test"`) || !strings.Contains(rec.Body.String(), `"site":"pixiv"`) {
+		t.Fatalf("passive ping while starting: %d %s", rec.Code, rec.Body)
+	}
+
+	for _, tc := range []struct {
+		path     string
+		wantIdle bool
+	}{{"/v1/ping?passive=1", true}, {"/v1/ping", false}} {
+		d, site, now := clockDeps(t)
+		d.Life.SetReady()
+		h := routes.Handler(d)
+		*now = now.Add(50 * time.Second)
+		if rec := call(h, "GET", tc.path, site); rec.Code != 200 {
+			t.Fatalf("%s: %d", tc.path, rec.Code)
+		}
+		*now = now.Add(20 * time.Second) // 70 s after the last activity, 20 s after the ping
+		if got := d.Life.IdleCheck(func() bool { return false }); got != tc.wantIdle {
+			t.Errorf("%s: idle = %v, want %v (passive must not reset the idle deadline)", tc.path, got, tc.wantIdle)
+		}
+	}
+}
+
+func post(h http.Handler, path, tok, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", "http://127.0.0.1:17841"+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if tok != "" {
+		req.Header.Set("X-Aether-Token", tok)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestWorksLookup(t *testing.T) {
+	d, site, now := clockDeps(t)
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.Run(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	d.Store = store.New(db, d.Rev)
+	t.Cleanup(func() { d.Store.Close() })
+	zTok, admin := app.NewToken(), app.NewToken()
+	d.Tokens.SetAdmin(admin)
+	d.Tokens.SetSiteTokens([]models.Token{{ID: 1, Site: "pixiv", Hash: app.HashToken(site)}, {ID: 2, Site: "zerochan", Hash: app.HashToken(zTok)}})
+	d.Life.SetReady()
+	for _, q := range []string{
+		`INSERT INTO placements(site, work_id, role, page, rel_path, sha256, length, created_at, updated_at) VALUES ('pixiv', '100', 'media', 0, 'p/100.png', 'x', 1, 0, 0)`,
+		`INSERT INTO placements(site, work_id, role, page, rel_path, sha256, length, created_at, updated_at) VALUES ('zerochan', '100', 'media', 0, 'z/100.png', 'x', 1, 0, 0)`,
+		`INSERT INTO placements(site, work_id, role, page, rel_path, sha256, length, created_at, updated_at) VALUES ('zerochan', '100', 'media', 1, 'z/100b.png', 'x', 1, 0, 0)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := routes.Handler(d)
+
+	ids := func(n int) string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = `"1"`
+		}
+		return `{"ids":[` + strings.Join(s, ",") + `]}`
+	}
+	for _, tc := range []struct {
+		name, body string
+		code       int
+	}{
+		{"empty", `{"ids":[]}`, 422},
+		{"201 duplicates", ids(201), 422},
+		{"invalid id", `{"ids":["100","abc"]}`, 422},
+		{"200 duplicates", ids(200), 200},
+	} {
+		if rec := post(h, "/v1/works/lookup", site, tc.body); rec.Code != tc.code {
+			t.Errorf("%s: %d %s", tc.name, rec.Code, rec.Body)
+		}
+	}
+
+	// the site comes only from the token
+	rec := post(h, "/v1/works/lookup", site, `{"ids":["100","101"]}`)
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"works":{"100":{"saved":1,"total":1}}}` {
+		t.Fatalf("pixiv: %d %s", rec.Code, rec.Body)
+	}
+	rec = post(h, "/v1/works/lookup", zTok, `{"ids":["100"]}`)
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"works":{"100":{"saved":2,"total":2}}}` {
+		t.Fatalf("zerochan: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(h, "/v1/works/lookup", site, `{"ids":["7"]}`); strings.TrimSpace(rec.Body.String()) != `{"works":{}}` {
+		t.Fatalf("empty works must be an object: %s", rec.Body)
+	}
+	if rec := post(h, "/v1/works/lookup", admin, `{"ids":["100"]}`); rec.Code != 401 {
+		t.Fatalf("admin token: %d", rec.Code)
+	}
+
+	// passive: a lookup never resets the idle timer
+	*now = now.Add(50 * time.Second)
+	post(h, "/v1/works/lookup", site, `{"ids":["100"]}`)
+	*now = now.Add(20 * time.Second)
+	if !d.Life.IdleCheck(func() bool { return false }) {
+		t.Fatal("lookup reset the idle timer")
 	}
 }

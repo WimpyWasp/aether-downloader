@@ -89,7 +89,7 @@ func AuthToken(scope Scope) httpx.Middleware {
 type Gate int
 
 const (
-	GatePing    Gate = iota // admitted before ready; counts as activity
+	GatePing    Gate = iota // admitted before ready; counts as activity unless ?passive=1
 	GateActive              // requires ready; counts as activity
 	GatePassive             // requires ready; does NOT count as activity (polls)
 )
@@ -100,7 +100,13 @@ const (
 func IdleGate(g Gate) httpx.Middleware {
 	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
 		return func(r *httpx.Request) *httpx.Response {
-			leave, ok := r.Deps.Life.Enter(g != GatePassive)
+			touch := g == GateActive
+			if g == GatePing {
+				// A passive ping (status refresh) reports state without
+				// keeping the daemon awake. Only ping reads the flag.
+				touch = r.URL.Query().Get("passive") != "1"
+			}
+			leave, ok := r.Deps.Life.Enter(touch)
 			if !ok {
 				return httpx.Status(http.StatusServiceUnavailable).With("X-Aether-State", "draining").With("Retry-After", "1")
 			}

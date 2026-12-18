@@ -14,7 +14,8 @@ export function isActiveJob(j: Job): boolean {
 
 export interface PollerOptions {
   intervalMs?: number;
-  onJobs: (jobs: Job[]) => void;
+  /** `replay`: part of a since=0 round (page load or daemon restart). */
+  onJobs: (jobs: Job[], meta: { replay: boolean }) => void;
   /** The daemon went away mid-poll: surface Wake & Retry, never wake from here. */
   onAsleep?: (err: DaemonError) => void;
   /** Extra "keep polling" condition (e.g. a local collection is running). */
@@ -24,6 +25,8 @@ export interface PollerOptions {
 export class JobPoller {
   private since = 0;
   private incarnation: string | null = null;
+  /** The since=0 round continues over `more` pages. */
+  private replayMore = false;
   private readonly jobs = new Map<string, Job>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight = false;
@@ -116,18 +119,21 @@ export class JobPoller {
     this.inFlight = true;
     let again = false;
     try {
+      const replay = this.since === 0 || this.replayMore;
       const res = await this.client.listJobs(this.since);
       if (this.incarnation !== null && res.incarnation !== this.incarnation) {
         // Daemon restarted: its revision counter restarted too.
         this.incarnation = res.incarnation;
         this.since = 0;
+        this.replayMore = false;
         again = true;
       } else {
         this.incarnation = res.incarnation;
         for (const j of res.jobs) this.jobs.set(j.id, j);
         this.since = Math.max(this.since, res.rev);
         if (res.more) again = true;
-        if (res.jobs.length) this.opts.onJobs(res.jobs);
+        this.replayMore = replay && !!res.more;
+        if (res.jobs.length) this.opts.onJobs(res.jobs, { replay });
       }
     } catch (err) {
       this.inFlight = false;

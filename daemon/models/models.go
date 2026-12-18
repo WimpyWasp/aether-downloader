@@ -283,3 +283,22 @@ type Token struct {
 	CreatedAt int64  `json:"createdAt"`
 	RevokedAt *int64 `json:"revokedAt,omitempty"`
 }
+
+// WorksLookupRequest is the POST /v1/works/lookup body.
+type WorksLookupRequest struct {
+	IDs []string `json:"ids"`
+}
+
+// WorkStatus is the archive record of one work: distinct media pages saved
+// out of the expected total. No paths, no timestamps.
+type WorkStatus struct {
+	Saved      int  `json:"saved"`
+	Total      int  `json:"total"`
+	Incomplete bool `json:"incomplete,omitempty"`
+}
+
+// WorksLookupResponse maps work id → status. Only works with at least one
+// media placement appear; Works is always an object.
+type WorksLookupResponse struct {
+	Works map[string]WorkStatus `json:"works"`
+}

@@ -4,7 +4,6 @@ import { AetherApp, type CollectedPage } from '../../core/app.ts';
 import { DaemonError } from '../../core/daemon/client.ts';
 import type { Job, WorkFacts } from '../../core/daemon/types.ts';
 import { Router, type Route } from '../../core/nav/router.ts';
-import { createFab } from '../../core/ui/fab.ts';
 import { HoverButton } from '../../core/ui/hover.ts';
 import { PreviewEngine, type PreviewAdapter } from '../../core/ui/preview.ts';
 import { createLimiter, limitedFetcher, ListingCrawler, MAX_PAGES_CAP, repairNeedsBrowser, resolveItem } from './collect.ts';
@@ -112,7 +111,7 @@ function main(): void {
       return m && isDetailDocument(document, location.href) ? { id: m[1]! } : null;
     },
     mount: ({ params }) => {
-      const fab = createFab(app.root, 'Download original', () => {
+      const action = app.setAction({ label: 'Download original', onClick: () => {
         app.submitSingle(`Zerochan #${params.id}`, async () => {
           const d = parseDetail(document, location.href);
           if (!d?.fullUrl || d.workId !== params.id) throw new Error('Original unavailable on this page.');
@@ -127,12 +126,8 @@ function main(): void {
             },
           } satisfies WorkFacts;
         });
-      });
-      const unHud = app.onHudVisibility((v) => fab.setRaised(v));
-      return () => {
-        unHud();
-        fab.destroy();
-      };
+      } });
+      return () => action.dispose();
     },
   };
 
@@ -144,18 +139,16 @@ function main(): void {
         const n = app.settings.get().maxPages;
         return n > 1 ? `Download all (${n} pages)` : 'Download all on this page';
       };
-      const fab = createFab(app.root, label(), () => startBatch(signal));
-      const unsub = app.settings.subscribe(() => fab.setLabel(label()));
-      const unHud = app.onHudVisibility((v) => fab.setRaised(v));
+      const action = app.setAction({ label: label(), onClick: () => startBatch(signal) });
+      const unsub = app.settings.subscribe(() => action.setLabel(label()));
       return () => {
-        unHud();
         unsub();
-        fab.destroy();
+        action.dispose();
       };
     },
   };
 
-  // Synchronous from the FAB click (gesture-bound wake inside withDaemon).
+  // Synchronous from the dock action click (gesture-bound wake inside withDaemon).
   const startBatch = (signal: AbortSignal): void => {
     const startUrl = location.href;
     const maxPages = Math.min(MAX_PAGES_CAP, app.settings.get().maxPages);

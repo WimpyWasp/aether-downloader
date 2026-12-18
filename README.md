@@ -143,11 +143,11 @@ Create scoped site tokens **after** installing the userscripts (each token is pr
   ```
 
 Open `https://www.pixiv.net/` (for Pixiv) and `https://www.zerochan.net/` (for Zerochan). On each site tab:
-1. Click the Tampermonkey toolbar icon -> **Pair / wake daemon** (note: `Pair Daemon Token…` opens only a bare prompt without status/wake controls, and the HUD stays hidden until a download runs).
+1. Click the daemon status pill at the bottom of the page (or the Tampermonkey toolbar icon -> **Pair / wake daemon**).
 2. Click **Set Token…** first and paste that site's token.
-3. Click **Wake** (order matters: clicking **Wake** before setting a token does nothing).
+3. Click **Wake** (it stays disabled until a token is set).
 4. Approve the one-time browser prompt to open `aetherdw.exe` (check **Always allow**), and allow Chrome's Local Network Access prompt for `127.0.0.1` if prompted. Note the 10-second wake budget: if answering the first prompt or a first-run Defender scan takes longer, click **Wake** once more.
-5. Confirm the Pairing card shows **Daemon: Ready** and **Token: Paired**.
+5. Confirm the Pairing card shows **Daemon: Ready** and **Token: Verified**.
 
 ### Step 4 — Verify End-to-End
 

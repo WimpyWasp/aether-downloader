@@ -1,9 +1,10 @@
 // AetherDownloader for Pixiv — entry point.
 import type { CollectionControl } from '../../core/collection.ts';
 import { AetherApp, type CollectedPage } from '../../core/app.ts';
+import { isComplete, WorkLookup } from '../../core/daemon/lookup.ts';
 import { onUrlChange } from '../../core/gm.ts';
 import { Router, type Route } from '../../core/nav/router.ts';
-import { createFab } from '../../core/ui/fab.ts';
+import { BadgeOverlay } from '../../core/ui/badges.ts';
 import { HoverButton } from '../../core/ui/hover.ts';
 import { PreviewEngine, type PreviewAdapter } from '../../core/ui/preview.ts';
 import { waitFor } from '../../core/util.ts';
@@ -20,7 +21,18 @@ type BatchRoute = Exclude<PixivRoute, { kind: 'artwork' }>;
 function main(): void {
   const limiter = createLimiter();
   const api = new PixivApi(limitedJsonFetcher(limiter));
-  const app = new AetherApp({ site: SITE, defaults: DEFAULTS, sampleWork: () => SAMPLE_WORK });
+  const app = new AetherApp({
+    site: SITE,
+    defaults: DEFAULTS,
+    sampleWork: () => SAMPLE_WORK,
+    badges: true,
+    onJobs: (jobs, { replay }) => lookup.observeJobs(jobs, replay),
+    onJobTracked: (id) => lookup.trackJob(id),
+  });
+
+  // ─── "Already archived" badges (global: home/following/discovery too) ──
+  const badgesOn = (): boolean => app.settings.get().badgesEnabled;
+  const lookup = new WorkLookup({ client: app.client, enabled: badgesOn });
   app.start();
 
   const single = (id: string): void => {
@@ -32,6 +44,30 @@ function main(): void {
   };
 
   const thumbId = (el: Element): string | null => (el.querySelector('img') ? artworkIdFromHref(el.getAttribute('href')) : null);
+
+  const overlay = new BadgeOverlay({
+    root: app.root,
+    selector: THUMB,
+    getWorkId: thumbId,
+    lookup,
+    enabled: badgesOn,
+    // The main artwork image is never badged.
+    exclude: (el) => el.closest('main figure') !== null,
+  });
+  let wasOn = badgesOn();
+  if (wasOn) overlay.attach();
+  app.settings.subscribe(() => {
+    const on = badgesOn();
+    if (on === wasOn) return;
+    wasOn = on;
+    // Off: observers stop and badges go; lookups stop because `enabled` is
+    // false (no new peek() is sent). On: observe again and re-query.
+    if (on) {
+      overlay.attach();
+      lookup.refresh();
+    } else overlay.detach();
+    lookup.notifyAll(); // repaint the artwork action label
+  });
 
   const hover = new HoverButton({ root: app.root, selector: THUMB, getWorkId: thumbId, onActivate: (_el, id) => single(id) });
   hover.attach();
@@ -72,8 +108,23 @@ function main(): void {
       return r?.kind === 'artwork' ? r.id : null;
     },
     mount: async ({ params: id, signal, isCurrent }) => {
-      const fab = createFab(app.root, 'Download artwork', () => single(id));
-      const unHud = app.onHudVisibility((v) => fab.setRaised(v));
+      const DEFAULT = 'Download artwork';
+      const action = app.setAction({ label: DEFAULT, onClick: () => single(id) });
+      // Registered now: a slow teardown cannot clear a newer route's action.
+      signal.addEventListener('abort', () => action.dispose(), { once: true });
+      // Same geometry for every label (see Dock): the label alone changes.
+      const paintAction = (): void => {
+        const st = lookup.status(id);
+        if (!st) action.setLabel(DEFAULT);
+        else if (isComplete(st)) action.setLabel('✓ Archived · Download again');
+        else action.setLabel(`Archived ${st.saved}/${st.total}${st.incomplete ? '!' : ''} · Download`);
+      };
+      const unSource = lookup.addSource(() => [id]);
+      const unUpdate = lookup.onUpdate((ids) => {
+        if (ids.includes(id)) paintAction();
+      });
+      paintAction();
+      lookup.want([id]);
       let unpin: (() => void) | null = null;
       // Wait for the artwork image (React renders late) — no global retry counter.
       const container = await waitFor(
@@ -83,8 +134,9 @@ function main(): void {
       if (container && isCurrent()) unpin = hover.pin(container, id);
       return () => {
         unpin?.();
-        unHud();
-        fab.destroy();
+        unUpdate();
+        unSource();
+        action.dispose();
       };
     },
   };
@@ -97,16 +149,12 @@ function main(): void {
     },
     mount: ({ params: route, signal }) => {
       const label = route.kind === 'bookmarks' ? 'Download bookmarks' : route.kind === 'search' ? 'Download search results' : route.tag ? 'Download visible results' : 'Download all works';
-      const fab = createFab(app.root, label, () => startBatch(route, signal));
-      const unHud = app.onHudVisibility((v) => fab.setRaised(v));
-      return () => {
-        unHud();
-        fab.destroy();
-      };
+      const action = app.setAction({ label, onClick: () => startBatch(route, signal) });
+      return () => action.dispose();
     },
   };
 
-  // Synchronous from the FAB click (gesture-bound wake inside withDaemon).
+  // Synchronous from the dock action click (gesture-bound wake inside withDaemon).
   const startBatch = (route: BatchRoute, signal: AbortSignal): void => {
     const maxPages = Math.min(MAX_PAGES_CAP, app.settings.get().maxPages);
     void app

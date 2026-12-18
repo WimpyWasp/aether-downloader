@@ -19,6 +19,7 @@ type Migration struct {
 // All lists migrations in order.
 var All = []Migration{
 	{Version: 1, Name: "0001_initial", Up: initial},
+	{Version: 2, Name: "0002_works_work", Up: worksWork},
 }
 
 // Run applies pending migrations.

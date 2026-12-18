@@ -1,4 +1,4 @@
-// Compact bottom-right Progress HUD: discovered · accepted · saved · need
+// Compact Progress HUD (stacked above the dock pill): discovered · accepted · saved · need
 // browser. "You can close this tab" appears only once the job is sealed; the
 // beforeunload prompt is armed only while a collection is still unsealed.
 import type { Job } from '../daemon/types.ts';
@@ -50,9 +50,10 @@ export class Hud {
     private readonly handlers: HudHandlers,
     private readonly onVisibilityChange: (visible: boolean) => void = () => {},
     private readonly opts: ActivationOptions = {},
+    parent: HTMLElement = root.layer,
   ) {
     this.el = h('section', { class: 'hud', role: 'region', 'aria-label': 'Aether progress', hidden: true });
-    root.layer.append(this.el);
+    parent.append(this.el);
   }
 
   get visible(): boolean {

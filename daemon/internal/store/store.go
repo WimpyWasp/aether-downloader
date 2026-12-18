@@ -1002,3 +1002,145 @@ func (s *Store) RevokeToken(ctx context.Context, id int64) error {
 	}
 	return nil
 }
+
+// ---------------------------------------------------------------- lookup
+
+// LookupWorks reports, per work id of site, the distinct media pages saved
+// (placements) out of the expected total. Only works with at least one media
+// placement are returned. Sidecars never count.
+//
+// total = max(pageCount, distinct media pages) of the newest job that holds
+// the work (jobs.created_at, then rowid), or max(saved, highest saved page + 1) when no job holds it.
+// Pages saved earlier beyond a shortened total do not count. An ugoira whose
+// .zip is saved but whose frames sidecar is not is marked incomplete.
+func (s *Store) LookupWorks(ctx context.Context, site string, ids []string) (map[string]models.WorkStatus, error) {
+	res := map[string]models.WorkStatus{}
+	if len(ids) == 0 {
+		return res, nil
+	}
+	in := strings.Repeat(",?", len(ids))[1:]
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, site)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+
+	type found struct {
+		pages  map[int]bool
+		zip    bool // media page 0 is an ugoira .zip
+		frames bool
+	}
+	byID := map[string]*found{}
+	rows, err := s.db.QueryContext(ctx, `SELECT work_id, role, page, rel_path FROM placements
+		WHERE site = ? AND work_id IN (`+in+`) AND role IN ('media', 'frames')`, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var workID, role, rel string
+		var page int
+		if err := rows.Scan(&workID, &role, &page, &rel); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		f := byID[workID]
+		if f == nil {
+			f = &found{pages: map[int]bool{}}
+			byID[workID] = f
+		}
+		if role == models.RoleFrames {
+			f.frames = true
+			continue
+		}
+		f.pages[page] = true
+		if page == 0 && strings.HasSuffix(strings.ToLower(rel), ".zip") {
+			f.zip = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Only works with at least one media placement are answered; the second
+	// query is restricted to those ids.
+	placed := make([]any, 0, len(byID)+1)
+	placed = append(placed, site)
+	for id, f := range byID {
+		if len(f.pages) > 0 {
+			placed = append(placed, id)
+		}
+	}
+	if len(placed) == 1 {
+		return res, nil
+	}
+	in = strings.Repeat(",?", len(placed)-1)[1:]
+
+	// Newest job holding each work: its facts' pageCount and its media
+	// output count.
+	expected := map[string]int{}
+	rows, err = s.db.QueryContext(ctx, `SELECT work_id, facts,
+			(SELECT COUNT(DISTINCT o.page) FROM outputs o WHERE o.job_id = x.job_id AND o.work_id = x.work_id AND o.role = 'media')
+		FROM (SELECT w.work_id, w.job_id, w.facts,
+				ROW_NUMBER() OVER (PARTITION BY w.work_id ORDER BY j.created_at DESC, j.rowid DESC) AS rn
+			FROM works w JOIN jobs j ON j.id = w.job_id AND j.site = ?
+			WHERE w.work_id IN (`+in+`)) x
+		WHERE x.rn = 1`, placed...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var workID, facts string
+		var outs int
+		if err := rows.Scan(&workID, &facts, &outs); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var wf struct {
+			Pixiv *struct {
+				PageCount int `json:"pageCount"`
+			} `json:"pixiv"`
+		}
+		total := outs
+		if json.Unmarshal([]byte(facts), &wf) == nil && wf.Pixiv != nil && wf.Pixiv.PageCount > total {
+			total = wf.Pixiv.PageCount
+		}
+		expected[workID] = total
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for id, f := range byID {
+		if len(f.pages) == 0 {
+			continue // frames only: not a saved work
+		}
+		st := models.WorkStatus{Incomplete: f.zip && !f.frames}
+		total := expected[id]
+		if total <= 0 {
+			// No job record: the highest saved page bounds the total, so gaps
+			// (pages 0 and 3 only) read as partial, not complete.
+			st.Saved = len(f.pages)
+			st.Total = st.Saved
+			for p := range f.pages {
+				if p+1 > st.Total {
+					st.Total = p + 1
+				}
+			}
+		} else {
+			for p := range f.pages {
+				if p >= 0 && p < total {
+					st.Saved++
+				}
+			}
+			st.Total = total
+		}
+		res[id] = st
+	}
+	return res, nil
+}

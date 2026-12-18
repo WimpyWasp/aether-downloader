@@ -2,6 +2,8 @@
 // handler response envelopes in daemon/handlers/*. Keep in lock-step.
 
 export const DAEMON_API_VERSION = 1;
+/** Oldest daemon with passive ping and POST /v1/works/lookup. */
+export const MIN_DAEMON = '1.1.0';
 export const MAX_WORKS_PER_CHUNK = 25;
 
 export type OutputRole = 'media' | 'meta' | 'frames';
@@ -256,6 +258,20 @@ export interface TemplatesResponse {
   template: Template;
   tokens: string[];
   default: string;
+}
+
+/** POST /v1/works/lookup: one archived work. No paths, no timestamps. */
+export interface WorkStatus {
+  /** Distinct media pages saved within 0 … total-1. */
+  saved: number;
+  total: number;
+  /** Ugoira ZIP saved without its frames sidecar. */
+  incomplete?: boolean;
+}
+
+/** POST /v1/works/lookup. Only works with at least one saved page appear. */
+export interface WorksLookupResponse {
+  works: Record<string, WorkStatus>;
 }
 
 /** Error body: `{"error": "<code>", ...extra}`. */

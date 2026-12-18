@@ -12,6 +12,7 @@ import (
 	"github.com/WimpyWasp/aether-downloader/daemon/handlers/ping"
 	"github.com/WimpyWasp/aether-downloader/daemon/handlers/plan"
 	"github.com/WimpyWasp/aether-downloader/daemon/handlers/templates"
+	"github.com/WimpyWasp/aether-downloader/daemon/handlers/works"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/app"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/httpx"
 	"github.com/WimpyWasp/aether-downloader/daemon/middleware"
@@ -24,10 +25,12 @@ func API(r *httpx.Router) {
 	site := r.Group(middleware.AuthToken(middleware.SiteOnly))
 	active := site.Group(middleware.IdleGate(middleware.GateActive), middleware.JSONOnly)
 	passive := site.Group(middleware.IdleGate(middleware.GatePassive))
+	passiveJSON := site.Group(middleware.IdleGate(middleware.GatePassive), middleware.JSONOnly)
 
 	active.Handle("GET /v1/capabilities", capabilities.Show)
 	active.Handle("POST /v1/plan", plan.Store)
 	passive.Handle("GET /v1/jobs", jobs.Index)
+	passiveJSON.Handle("POST /v1/works/lookup", works.Lookup)
 	active.Handle("GET /v1/jobs/{id}", jobs.Show)
 	active.Handle("PUT /v1/jobs/{id}", jobs.Upsert)
 	active.Handle("PUT /v1/jobs/{id}/chunks/{seq}", jobs.PutChunk)

@@ -1,5 +1,5 @@
-// Top-right, non-blocking toasts. The FAB/HUD own the bottom-right corner
-// (MV3 bug #21: toasts covered the FAB).
+// Top-right, non-blocking toasts. The dock owns the bottom edge
+// (MV3 bug #21: toasts covered the download button).
 import { h, isUserActivation } from './dom.ts';
 import type { UiRoot } from './root.ts';
 

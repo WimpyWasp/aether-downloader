@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonClient, DaemonError } from '../../src/core/daemon/client.ts';
+import { LOOKUP_BACKOFF_MIN_MS, LOOKUP_CACHE_KEY, WorkLookup } from '../../src/core/daemon/lookup.ts';
 import { JobPoller } from '../../src/core/daemon/poll.ts';
 import { MAX_BATCH_BYTES, JobSubmitter, type JobStore, type PersistedJob } from '../../src/core/daemon/submit.ts';
 import type { ChunkRequest, WorkFacts } from '../../src/core/daemon/types.ts';
 import { runWithDaemon, triggerWakeSync, waitUntilReady, WAKE_URL } from '../../src/core/daemon/wake.ts';
-import { gmRequest, GmRequestError } from '../../src/core/gm.ts';
+import { gmRequest, GmRequestError, type GmRequest } from '../../src/core/gm.ts';
 import { fakeTransport, job, makeClient, ping, readyClient, refused, res, timedOut } from '../helpers/daemon.ts';
 import { installGm, type GmStub } from '../helpers/gm.ts';
 
@@ -415,5 +416,165 @@ describe('idempotent submission', () => {
   it('daemon transport errors surface as GmRequestError only for aborts', async () => {
     const c = await readyClient(fakeTransport(() => new GmRequestError('abort', 'aborted')));
     await expect(c.capabilities()).rejects.toBeInstanceOf(GmRequestError);
+  });
+});
+
+describe('passive status and archive lookup', () => {
+  const lookupReq = (r: GmRequest) => r.url.endsWith('/v1/works/lookup');
+  const pings = (calls: GmRequest[]) => calls.filter((r) => r.url.includes('/v1/ping')).map((r) => r.url.replace('http://127.0.0.1:17841', ''));
+
+  it('pairingChanged() clears version and incarnation and notifies', async () => {
+    let token = 'a';
+    const c = new DaemonClient('testsite', () => ({ token, port: 17841 }), fakeTransport(() => res(200, { ok: true, ready: true, site: 'testsite', incarnation: 'i', api: 1, version: '1.1.0', rev: 0 })));
+    await c.ping();
+    expect([c.version, c.incarnation, c.identityVerified]).toEqual(['1.1.0', 'i', true]);
+    const seen = vi.fn();
+    c.onPairing(seen);
+    token = 'b';
+    c.pairingChanged();
+    expect([c.version, c.incarnation, c.identityVerified]).toEqual([null, null, false]);
+    expect(seen).toHaveBeenCalled();
+  });
+
+  it('an older probe cannot overwrite a newer result', async () => {
+    let releaseOld!: (r: ReturnType<typeof ping>) => void;
+    const t = fakeTransport((_, n) => n === 1 ? new Promise((r) => (releaseOld = r)) : res(401));
+    const c = makeClient(t);
+    const old = c.ping({ passive: true });
+    expect(await c.ping({ passive: true })).toBe('auth_error');
+    releaseOld(ping(true));
+    await old;
+    expect(c.state).toBe('auth_error');
+    expect(c.identityVerified).toBe(false);
+  });
+
+  it('a newer passive ping does not supersede an in-flight active ping', async () => {
+    let releaseActive!: (r: ReturnType<typeof ping>) => void;
+    const t = fakeTransport((_, n) => n === 1 ? new Promise((r) => (releaseActive = r)) : refused());
+    const c = makeClient(t);
+    const active = c.ping();
+    expect(await c.ping({ passive: true })).toBe('sleeping');
+    releaseActive(ping(true));
+    // The active caller (call(), waitUntilReady) needs its result applied.
+    expect(await active).toBe('ready');
+    expect(c.state).toBe('ready');
+    expect(c.identityVerified).toBe(true);
+  });
+
+  it('a passive ping does not move waking back to sleeping', async () => {
+    const t = fakeTransport(() => refused());
+    const c = makeClient(t);
+    c.setState('waking');
+    await c.ping({ passive: true });
+    expect(c.state).toBe('waking');
+    expect(pings(t.calls)).toEqual(['/v1/ping?passive=1']);
+  });
+
+  it('peek() never wakes or sets state itself; a network error sends exactly one passive ping', async () => {
+    const replies = [ping(true), refused(), refused()];
+    const t = fakeTransport((_, n) => replies[n - 1]!);
+    const c = makeClient(t);
+    const states = vi.fn();
+    expect(await c.peek(['1'])).toEqual({ ok: false, kind: 'not_ready' });
+    expect(t.calls).toHaveLength(0);
+    await c.ping({ passive: true });
+    c.onState(states);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click');
+    expect(await c.peek(['1'])).toEqual({ ok: false, kind: 'transient' });
+    expect(t.calls.filter(lookupReq)).toHaveLength(1);
+    expect(pings(t.calls)).toEqual(['/v1/ping?passive=1', '/v1/ping?passive=1']);
+    // The state change came from the passive ping, not from peek().
+    expect(states.mock.calls).toEqual([['sleeping']]);
+    expect(click).not.toHaveBeenCalled();
+    expect(await c.peek(['1'])).toEqual({ ok: false, kind: 'not_ready' });
+    expect(t.calls).toHaveLength(3);
+  });
+
+  function lookupHarness(handler: (req: GmRequest, n: number) => ReturnType<typeof res> | Error, token = 'tok') {
+    let tok = token;
+    const t = fakeTransport((req, n) => req.url.includes('/v1/ping') ? ping(true) : handler(req, n));
+    const client = new DaemonClient('testsite', () => ({ token: tok, port: 17841 }), t);
+    const lookup = new WorkLookup({ client, enabled: () => true });
+    const seen: string[] = [];
+    lookup.addSource(() => seen);
+    return { t, client, lookup, seen, setToken: (v: string) => {
+      tok = v;
+      client.pairingChanged();
+    } };
+  }
+
+  it('peek(): transient failures back off and re-arm on a ready ping; 404 stays off', async () => {
+    vi.useFakeTimers();
+    let reply: ReturnType<typeof res> | Error = res(503);
+    const h = lookupHarness(() => reply);
+    await h.client.ping({ passive: true });
+    h.seen.push('5');
+    h.lookup.want(['5']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(LOOKUP_BACKOFF_MIN_MS - 500);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(1); // still backing off
+    reply = res(200, { works: { 5: { saved: 1, total: 2 } } });
+    await h.client.ping({ passive: true }); // any ready ping re-arms at once
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(2);
+    expect(h.lookup.status('5')).toEqual({ saved: 1, total: 2 });
+
+    reply = res(404);
+    h.seen.push('6');
+    h.lookup.want(['6']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(3);
+    h.seen.push('7');
+    h.lookup.want(['7']);
+    await h.client.ping({ passive: true });
+    await vi.advanceTimersByTimeAsync(LOOKUP_BACKOFF_MIN_MS * 20);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(3); // sticky off until pairing/version/incarnation changes
+    h.lookup.destroy();
+  });
+
+  it('peek(): its own recovery ping does not reset the backoff (lookup 500, ping ready)', async () => {
+    vi.useFakeTimers();
+    const h = lookupHarness((req) => (lookupReq(req) ? res(500) : ping(true)));
+    await h.client.ping({ passive: true });
+    h.seen.push('5');
+    h.lookup.want(['5']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(LOOKUP_BACKOFF_MIN_MS + 100);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(LOOKUP_BACKOFF_MIN_MS + 100);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(2); // second delay doubled
+    await vi.advanceTimersByTimeAsync(LOOKUP_BACKOFF_MIN_MS);
+    expect(h.t.calls.filter(lookupReq)).toHaveLength(3);
+    h.lookup.destroy();
+  });
+
+  it('persists positive results in GM storage keyed by pairing', async () => {
+    vi.useFakeTimers();
+    const h = lookupHarness((req) => res(200, { works: JSON.parse(req.body!).ids.includes('9') ? { 9: { saved: 3, total: 3 } } : {} }));
+    await h.client.ping({ passive: true });
+    h.seen.push('9', '10');
+    h.lookup.want(['9', '10']);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(h.lookup.status('9')).toEqual({ saved: 3, total: 3 });
+    expect(h.lookup.status('10')).toBeNull();
+    const stored = gm.store.get(LOOKUP_CACHE_KEY) as { pairing: string; works: unknown[] };
+    expect(Object.keys(stored).sort()).toEqual(['pairing', 'v', 'works']);
+    expect(stored.pairing).toBe(h.client.pairing.id); // the hash, never the token
+    expect(stored.works).toEqual([['9', 3, 3, 0]]); // negatives are not persisted
+    h.lookup.destroy();
+
+    // A new tab with the same pairing renders it before any lookup (daemon asleep).
+    const same = lookupHarness(() => refused());
+    expect(same.client.state).toBe('sleeping');
+    expect(same.lookup.status('9')).toEqual({ saved: 3, total: 3 });
+    // Another pairing never sees it.
+    same.setToken('other');
+    expect(same.lookup.status('9')).toBeUndefined();
+    const other = lookupHarness(() => refused(), 'other');
+    expect(other.lookup.status('9')).toBeUndefined();
+    same.lookup.destroy();
+    other.lookup.destroy();
   });
 });

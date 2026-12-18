@@ -78,19 +78,36 @@ const gatedButton = (label: string, onClick: (e: MouseEvent) => void, opts: Acti
     if (isUserActivation(e, opts)) onClick(e);
   }, cls);
 
-export const PAIRED_LABEL = 'Paired';
 export const NOT_PAIRED_LABEL = 'Not paired';
+export const UNVERIFIED_LABEL = 'Saved (unverified)';
+export const VERIFIED_LABEL = 'Verified';
+export const REJECTED_LABEL = 'Rejected';
 
-/** "Paired" / "Not paired" line. The token itself is never rendered. */
-function pairedStatus(client: DaemonClient, hasToken: () => boolean): { el: HTMLElement; paint: () => void; dispose: () => void } {
+/**
+ * Token line: Not paired / Saved (unverified) / Verified / Rejected, plus the
+ * daemon version once known. The token itself is never rendered. `toggles`
+ * (Wake, Clear Token) are disabled while unpaired.
+ */
+function pairedStatus(client: DaemonClient, hasToken: () => boolean, toggles: HTMLButtonElement[] = []): { el: HTMLElement; version: HTMLElement; paint: () => void; dispose: () => void } {
   const el = h('span', { class: 'paired-status' });
+  const version = h('span', { class: 'daemon-version' });
   const paint = (): void => {
     const paired = hasToken();
+    const label = !paired ? NOT_PAIRED_LABEL
+      : client.state === 'auth_error' ? REJECTED_LABEL
+        : client.identityVerified ? VERIFIED_LABEL : UNVERIFIED_LABEL;
     el.dataset['paired'] = String(paired);
-    el.textContent = paired ? PAIRED_LABEL : NOT_PAIRED_LABEL;
+    el.textContent = label;
+    version.textContent = client.version ?? '—';
+    for (const b of toggles) b.disabled = !paired;
   };
   paint();
-  return { el, paint, dispose: client.onState(paint) };
+  const offState = client.onState(paint);
+  const offPairing = client.onPairing(paint);
+  return { el, version, paint, dispose: () => {
+    offState();
+    offPairing();
+  } };
 }
 
 function statePill(client: DaemonClient): { el: HTMLElement; dispose: () => void } {
@@ -123,12 +140,17 @@ export interface PairingCardOptions extends ActivationOptions {
 
 export function openPairingCard(root: UiRoot, opts: PairingCardOptions): ModalHandle {
   const pill = statePill(opts.client);
+  const clearBtn = gatedButton('Clear Token', () => {
+    opts.onClearToken();
+    status.paint();
+  }, opts, 'btn-danger');
+  const wakeBtn = gatedButton('Wake', (e) => opts.onWake(e), opts);
   // No token field lives in the page-hosted DOM: only the paired status.
-  const status = pairedStatus(opts.client, opts.hasToken);
+  const status = pairedStatus(opts.client, opts.hasToken, [clearBtn, wakeBtn]);
   const m = openModal(root, {
     title: 'Pair with aetherd',
     body: [
-      h('p', {}, 'Daemon: ', pill.el),
+      h('p', {}, 'Daemon: ', pill.el, ' · version ', status.version),
       h('p', {}, 'Token: ', status.el),
       h('p', {}, 'Create a site token on this PC, then click "Set Token…" and paste it into the browser dialog:'),
       h('pre', {}, `& "$env:LOCALAPPDATA\\Aether\\aetherd.exe" token create --site ${opts.site}`),
@@ -136,11 +158,8 @@ export function openPairingCard(root: UiRoot, opts: PairingCardOptions): ModalHa
       opts.about ? h('p', { class: 'hint' }, opts.about) : null,
     ].filter((n): n is NonNullable<typeof n> => n !== null),
     actions: [
-      gatedButton('Clear Token', () => {
-        opts.onClearToken();
-        status.paint();
-      }, opts, 'btn-danger'),
-      gatedButton('Wake', (e) => opts.onWake(e), opts),
+      clearBtn,
+      wakeBtn,
       gatedButton('Set Token…', (e) => {
         opts.onSetToken(e);
         status.paint();
@@ -170,6 +189,8 @@ export interface SettingsModalOptions extends ActivationOptions {
   /** "Set Token…" (window.prompt, synchronous from the trusted click). */
   onSetToken: (e: MouseEvent) => void;
   onClearToken: () => void;
+  /** The site draws archive badges: show their on/off setting. */
+  badges?: boolean;
 }
 
 type NumKey = 'daemonPort' | 'maxPages' | 'previewDelay' | 'previewMaxHeight' | 'previewMaxWidth';
@@ -188,10 +209,15 @@ export function openSettingsModal(root: UiRoot, opts: SettingsModalOptions): Mod
     num('daemonPort', 'Daemon port (127.0.0.1)', 1024, 65535),
   ];
   const previewToggle = h('input', { type: 'checkbox', checked: s.previewEnabled, id: 'aether-preview-enabled' });
+  const badgesToggle = opts.badges ? h('input', { type: 'checkbox', checked: s.badgesEnabled, id: 'aether-badges-enabled' }) : null;
 
   // Daemon-side folder template with a live dry-run preview.
   const pill = statePill(opts.client);
-  const paired = pairedStatus(opts.client, opts.hasToken);
+  const clearBtn = gatedButton('Clear Token', () => {
+    opts.onClearToken();
+    paired.paint();
+  }, opts, 'btn-danger');
+  const paired = pairedStatus(opts.client, opts.hasToken, [clearBtn]);
   const tplInput = h('input', { type: 'text', spellcheck: 'false', placeholder: 'loading…', disabled: true, 'aria-label': 'Folder template' });
   const tokens = h('p', { class: 'hint' });
   const preview = h('pre', {}, '—');
@@ -253,13 +279,16 @@ export function openSettingsModal(root: UiRoot, opts: SettingsModalOptions): Mod
   };
 
   const unsub = opts.store.subscribe((next, remote) => {
-    if (remote) previewToggle.checked = next.previewEnabled;
+    if (!remote) return;
+    previewToggle.checked = next.previewEnabled;
+    if (badgesToggle) badgesToggle.checked = next.badgesEnabled;
   });
 
   const m = openModal(root, {
     title: 'AetherDownloader settings',
     body: [
       h('div', { class: 'field row' }, previewToggle, h('label', { for: 'aether-preview-enabled' }, 'Hover preview')),
+      ...(badgesToggle ? [h('div', { class: 'field row' }, badgesToggle, h('label', { for: 'aether-badges-enabled' }, 'Mark archived works on thumbnails'))] : []),
       ...fields.map(([el]) => el),
       h('h2', {}, 'Folder template (daemon)'),
       h('p', {}, 'Daemon: ', pill.el, ' ', connectBtn),
@@ -269,10 +298,7 @@ export function openSettingsModal(root: UiRoot, opts: SettingsModalOptions): Mod
           paired.paint();
         }, opts),
         ' ',
-        gatedButton('Clear Token', () => {
-          opts.onClearToken();
-          paired.paint();
-        }, opts, 'btn-danger')),
+        clearBtn),
       h('div', { class: 'field' }, tplInput),
       tokens,
       h('p', { class: 'hint' }, 'Live path preview:'),
@@ -285,6 +311,7 @@ export function openSettingsModal(root: UiRoot, opts: SettingsModalOptions): Mod
       button('Cancel', () => m.close()),
       gatedButton('Save', () => {
         const patch: Partial<UiSettings> = { previewEnabled: previewToggle.checked };
+        if (badgesToggle) patch.badgesEnabled = badgesToggle.checked;
         for (const [, read] of fields) {
           const [k, v] = read();
           patch[k] = v;

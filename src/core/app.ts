@@ -1,16 +1,19 @@
 // Shared shell for a site script: one ShadowRoot UI, the daemon client and
-// its gesture-bound wake gate, the HUD + 1 s poller, pairing/settings modals,
+// its gesture-bound wake gate, the dock (status + action + HUD) and 1 s
+// poller, pairing/settings modals,
 // menu commands, and the single-work / collection submission flows. Sites
 // supply parsing and collection; nothing here knows a site by name.
 import { CollectionControl } from './collection.ts';
 import { DaemonClient, DaemonError } from './daemon/client.ts';
 import { JobPoller } from './daemon/poll.ts';
+import { isKnownOlder } from './daemon/semver.ts';
 import { clearMatchingJob, CollectingJobExistsError, gmJobStore, jobAction, JobSubmitter, type JobStore, type PersistedJob } from './daemon/submit.ts';
-import type { Job, PlanResponse, WorkFacts } from './daemon/types.ts';
+import { MIN_DAEMON, type Job, type PlanResponse, type WorkFacts } from './daemon/types.ts';
 import { runWithDaemon } from './daemon/wake.ts';
 import { getScriptInfo, registerMenuCommand, type ScriptInfo } from './gm.ts';
 import { RateLimitedError } from './net/http.ts';
 import { SettingsStore, type UiSettings } from './settings.ts';
+import { Dock, type DockAction, type DockActionHandle } from './ui/dock.ts';
 import { Hud, type HudModel } from './ui/hud.ts';
 import { openBatchReview, openPairingCard, openSettingsModal, type ModalHandle, type ReviewOptions } from './ui/modal.ts';
 import { createUiRoot, type UiRoot } from './ui/root.ts';
@@ -23,10 +26,14 @@ export interface AppOptions {
   /** Representative work for the settings path preview. */
   sampleWork?: () => WorkFacts | null;
   /** Site hook for every poll update (e.g. needs_browser auto-repair). */
-  onJobs?: (jobs: Job[]) => void;
+  onJobs?: (jobs: Job[], meta: { replay: boolean }) => void;
+  /** This tab created or adopted a job. */
+  onJobTracked?: (jobId: string) => void;
   /** HUD "Repair" button. */
   onRepair?: (job: Job) => Promise<void>;
   jobStore?: JobStore;
+  /** The site draws "already archived" badges (shows the badge setting). */
+  badges?: boolean;
 }
 
 /** One batch page from a site collector. */
@@ -63,6 +70,7 @@ export class AetherApp {
   readonly client: DaemonClient;
   readonly poller: JobPoller;
   readonly hud: Hud;
+  readonly dock: Dock;
   private focus: Focus | null = null;
   /** Jobs created or adopted by this tab (auto-repair scope). */
   private readonly mine = new Set<string>();
@@ -81,19 +89,20 @@ export class AetherApp {
     this.client = new DaemonClient(opts.site, () => ({ port: s().daemonPort, token: s().daemonToken }));
     this.settings.subscribe(() => this.client.pairingChanged());
     this.poller = new JobPoller(this.client, {
-      onJobs: (jobs) => {
+      onJobs: (jobs, meta) => {
         for (const job of jobs) {
           if (!job.canceled || !this.collections.has(job.id)) continue;
           this.cancelCollection(job.id);
         }
         this.paint();
-        opts.onJobs?.(jobs);
+        opts.onJobs?.(jobs, meta);
       },
       onAsleep: () => {
         if (!this.retry) this.asleep(() => Promise.resolve(this.poller.start()));
       },
       keepAlive: () => this.collections.size > 0,
     });
+    this.dock = new Dock(this.root, this.client, () => this.openPairing());
     this.hud = new Hud(this.root, {
       pause: (e) => this.jobAct(e, 'pause'),
       resume: (e) => this.jobAct(e, 'resume'),
@@ -114,27 +123,40 @@ export class AetherApp {
         this.focus = null;
         this.hud.hide();
       },
-    }, (visible) => {
-      for (const cb of [...this.hudListeners]) cb(visible);
-    });
+    }, undefined, {}, this.dock.hudSlot);
   }
 
-  private readonly hudListeners = new Set<(visible: boolean) => void>();
-
-  /** FABs lift above the HUD while it is shown. */
-  onHudVisibility(cb: (visible: boolean) => void): () => void {
-    this.hudListeners.add(cb);
-    cb(this.hud.visible);
-    return () => this.hudListeners.delete(cb);
+  /**
+   * Show the page's download action in the dock. Dispose is ownership-checked:
+   * a slow teardown of an older route never clears a newer route's action.
+   */
+  setAction(a: DockAction): DockActionHandle {
+    return this.dock.setAction(a);
   }
+
+  /**
+   * Passive status refresh (does not reset the daemon's idle timer). Skipped
+   * for a known daemon older than MIN_DAEMON, which would treat it as an
+   * active ping, and while a wake is polling.
+   */
+  refreshStatus(): void {
+    if (!this.client.paired || this.client.state === 'waking') return;
+    if (isKnownOlder(this.client.version, MIN_DAEMON)) return;
+    void this.client.ping({ passive: true });
+  }
+
+  private readonly onVisibility = (): void => {
+    if (!document.hidden) this.refreshStatus();
+  };
 
   /** Page-load wiring: menu commands, authenticated ping (paired only), stale collection check. */
   start(): void {
-    registerMenuCommand('Pair Daemon Token…', this.setToken);
     registerMenuCommand('Settings', () => this.openSettings());
     registerMenuCommand('Pair / wake daemon', () => this.openPairing());
+    document.addEventListener('visibilitychange', this.onVisibility);
     if (!this.client.paired) return; // unpaired: no automatic ping
-    void this.client.ping().then(async (state) => {
+    // Passive: a page load is not activity. A 1.0 daemon ignores ?passive=1.
+    void this.client.ping({ passive: true }).then(async (state) => {
       if (state !== 'ready') return;
       const record = this.store.load();
       if (!record || record.sealed || record.site !== this.opts.site) return;
@@ -203,7 +225,8 @@ export class AetherApp {
     const token = window.prompt(`Paste the aetherd site token for ${this.opts.site}`)?.trim();
     if (!token) return;
     this.settings.update({ daemonToken: token });
-    void this.client.ping();
+    this.client.pairingChanged();
+    void this.client.ping({ passive: true });
   };
 
   private readonly clearToken = (): void => {
@@ -222,6 +245,7 @@ export class AetherApp {
       onWake: () => void this.withDaemon(async () => this.toast.show('aetherd is ready.', 'success')),
     });
     void this.pairing.closed.then(() => (this.pairing = null));
+    this.refreshStatus();
   }
 
   openSettings(): void {
@@ -233,6 +257,7 @@ export class AetherApp {
       onClearToken: this.clearToken,
       client: this.client,
       sampleWork: this.opts.sampleWork ?? (() => null),
+      badges: this.opts.badges === true,
       withDaemon: (task) => this.withDaemon(task),
       openPairing: () => this.openPairing(),
     });
@@ -273,6 +298,7 @@ export class AetherApp {
 
   track(jobId: string, title: string, phase: HudModel['phase'] = 'sealed'): void {
     this.mine.add(jobId);
+    this.opts.onJobTracked?.(jobId);
     this.focus = { jobId, title, phase, discovered: 0 };
     this.paint();
     this.poller.start();
@@ -394,6 +420,7 @@ export class AetherApp {
         progress.jobId = id;
         this.collections.set(id, control);
         this.mine.add(id);
+        this.opts.onJobTracked?.(id);
         this.poller.start();
       }
       if (!queuedInitial) {

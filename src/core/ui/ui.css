@@ -11,7 +11,12 @@
   width: 0;
   height: 0;
   z-index: 2147483647;
+}
 
+/* Design tokens live inside the shadow tree. Page CSS can override :host
+   (e.g. swap --font for a unicode-range probe font), but not these. */
+.layer,
+.sr-only {
   --aether-50: oklch(0.97 0.01 280);
   --aether-100: oklch(0.93 0.03 280);
   --aether-200: oklch(0.86 0.06 280);
@@ -115,36 +120,155 @@ button:disabled {
   display: none;
 }
 
-/* ─── FAB ─────────────────────────────────────────────────── */
+/* ─── Archived badges (first layer child: below everything) ─ */
 
-.fab {
+.badges {
   position: fixed;
-  right: 24px;
-  bottom: 24px;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.badges.scrolling {
+  visibility: hidden;
+}
+.badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font: 600 11px/18px var(--font);
+  text-align: center;
+  color: oklch(0.15 0.02 280);
+  pointer-events: none;
+  box-shadow: 0 1px 4px oklch(0 0 0 / 0.45);
+}
+.badge[hidden] {
+  display: none;
+}
+.badge.ok {
+  background: var(--accent-green);
+}
+.badge.partial {
+  background: var(--accent-amber);
+}
+
+/* ─── Dock: HUD above one [status | action] pill ──────────── */
+
+.dock {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border: none;
+  max-width: calc(100vw - 16px);
+  pointer-events: none;
+}
+.dock-hud {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.dock-pill {
+  display: flex;
+  align-items: stretch;
+  pointer-events: auto;
   border-radius: 999px;
-  font-weight: 600;
-  background: linear-gradient(135deg, var(--aether-500), var(--aether-700));
+  background: var(--surface-overlay);
+  border: 1px solid oklch(1 0 0 / 0.12);
   box-shadow: var(--shadow-fab);
   animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
-.fab[data-busy] {
-  opacity: 0.7;
+.dock-pill > button {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 8px 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.fab.with-hud {
-  bottom: 168px;
+.dock-pill > button:first-child {
+  border-radius: 999px 0 0 999px;
+}
+.dock-pill > button:last-child {
+  border-radius: 0 999px 999px 0;
+}
+.dock-pill > .dock-status:has(+ .dock-action[hidden]) {
+  border-radius: 999px;
+}
+.dock-pill > .dock-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 168px;
+  font-size: 12px;
+  color: var(--aether-100);
+}
+.dock-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dock-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--aether-300);
+}
+.dock-status[data-state='ready'] .dock-dot {
+  background: var(--accent-green);
+}
+.dock-status[data-state='waking'] .dock-dot,
+.dock-status[data-state='starting'] .dock-dot {
+  background: var(--accent-amber);
+}
+.dock-status[data-state='auth_error'] .dock-dot,
+.dock-status[data-state='version_mismatch'] .dock-dot,
+.dock-status[data-state='unreachable'] .dock-dot {
+  background: var(--accent-red);
+}
+.dock-status[data-state='unpaired'] .dock-dot,
+.dock-status[data-state='sleeping'] .dock-dot {
+  background: var(--aether-400);
+}
+/* Fixed geometry: a label change never moves or resizes the action. */
+.dock-pill > .dock-action {
+  width: 248px;
+  font-weight: 600;
+  text-align: left;
+  border-left: 1px solid oklch(1 0 0 / 0.12);
+  background: linear-gradient(135deg, var(--aether-500), var(--aether-700));
+}
+.dock-pill > .dock-action:hover {
+  background: linear-gradient(135deg, var(--aether-400), var(--aether-600));
+}
+.dock-pill > .dock-action[hidden] {
+  display: none;
+}
+@media (max-width: 600px) {
+  .dock-pill > button {
+    padding: 6px 10px;
+  }
+  .dock-pill > .dock-status {
+    width: 112px;
+  }
+  .dock-pill > .dock-action {
+    width: 168px;
+  }
+  .dock .hud {
+    width: min(320px, calc(100vw - 16px));
+  }
 }
 
-/* ─── HUD ─────────────────────────────────────────────────── */
+/* ─── HUD (in-flow inside the dock) ───────────────────────── */
 
 .hud {
-  position: fixed;
-  right: 24px;
-  bottom: 24px;
   width: 320px;
   padding: 12px 14px;
   pointer-events: auto;
@@ -212,7 +336,7 @@ button:disabled {
   padding: 3px 8px;
 }
 
-/* ─── Toasts (top-right; never overlaps FAB/HUD) ──────────── */
+/* ─── Toasts (top-right; never overlaps the dock) ─────────── */
 
 .toasts {
   position: fixed;
