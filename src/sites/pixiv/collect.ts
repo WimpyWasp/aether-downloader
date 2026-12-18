@@ -276,7 +276,7 @@ export async function collectBatch(route: Exclude<PixivRoute, { kind: 'artwork' 
 
 // ─── Thumbnail helpers ───────────────────────────────────────────────
 
-const THUMB_RE = /\/img\/(\d{4}\/\d{2}\/\d{2}\/\d{2}\/\d{2}\/\d{2})\/([1-9]\d{0,11})_p(\d+)/;
+const THUMB_RE = /\/img\/(\d{4}\/\d{2}\/\d{2}\/\d{2}\/\d{2}\/\d{2})\/([1-9]\d{0,11}(?:-[0-9a-f]{32})?)_p(\d+)/;
 
 /** Any pximg thumbnail → the regular 1200 px master of the same page. */
 export function thumbToRegular(src: string): string | null {

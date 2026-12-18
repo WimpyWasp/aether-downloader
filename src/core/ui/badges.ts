@@ -366,10 +366,15 @@ export class BadgeOverlay {
         this.occluded.add(p.el); // hidden until the first hit test
         this.container.append(b);
       }
-      b.className = isComplete(p.status) ? 'badge ok' : 'badge partial';
-      b.textContent = badgeLabel(p.status);
-      b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
-      b.hidden = this.occluded.has(p.el);
+      // Images load in waves on large grids. Leave unchanged badges alone.
+      const cls = isComplete(p.status) ? 'badge ok' : 'badge partial';
+      const label = badgeLabel(p.status);
+      const transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
+      const hidden = this.occluded.has(p.el);
+      if (b.className !== cls) b.className = cls;
+      if (b.textContent !== label) b.textContent = label;
+      if (b.style.transform !== transform) b.style.transform = transform;
+      if (b.hidden !== hidden) b.hidden = hidden;
     }
     for (const el of [...this.badges.keys()]) if (!keep.has(el)) this.release(el);
   }
@@ -423,7 +428,7 @@ export class BadgeOverlay {
       if (this.badges.get(el) !== b) continue; // released or reused meanwhile
       if (covered) this.occluded.add(el);
       else this.occluded.delete(el);
-      b.hidden = covered;
+      if (b.hidden !== covered) b.hidden = covered;
     }
   }
 }

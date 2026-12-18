@@ -84,17 +84,21 @@ function main(): void {
     getWorkId: thumbId,
     // Regular 1200 px master; the page's own <img> carries the Pixiv Referer.
     getPreviewUrls: (el) => {
-      const src = el.querySelector('img')?.getAttribute('src');
-      const regular = src ? thumbToRegular(src) : null;
+      const img = el.querySelector('img');
+      const regular = img && (thumbToRegular(img.currentSrc) ?? thumbToRegular(img.src));
       return regular ? [regular] : [];
     },
+    // Let short hovers use just the CDN, leaving API capacity for downloads.
+    upgradeDelayMs: 350,
     resolvePreviewUrls: async (el, signal) => {
       const id = thumbId(el);
       if (!id) return [];
       const b = await api.illust(id, signal);
       if ((b.pageCount ?? 1) <= 1 || b.illustType === 2) return b.urls?.regular ? [b.urls.regular] : [];
-      const pages = await api.pages(id, signal);
-      return pages.map((p) => p.urls.regular).filter((u): u is string => !!u);
+      // A failed page list can still leave a usable cover on the artwork.
+      const pages = await api.pages(id, signal).catch(() => []);
+      const urls = pages.map((p) => p.urls.regular).filter((u): u is string => !!u);
+      return urls.length || !b.urls?.regular ? urls : [b.urls.regular];
     },
     // Synchronous, cache-only (MV3 bug #10).
     getWorkMeta: (el) => {

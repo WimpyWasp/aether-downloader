@@ -3,7 +3,7 @@
 // and #22 (unbounded indexRecord). Generation guards drop stale async results.
 import { LRU } from '../lru.ts';
 import type { UiSettings } from '../settings.ts';
-import { isPlainShortcut } from '../util.ts';
+import { isPlainShortcut, sleep } from '../util.ts';
 import { h, isUserActivation, type ActivationOptions } from './dom.ts';
 import type { UiRoot } from './root.ts';
 
@@ -22,6 +22,8 @@ export interface PreviewAdapter {
   getPreviewUrls(el: Element): string[];
   /** Synchronous, cache-only metadata. Must never return a Promise. */
   getWorkMeta(el: Element): WorkMeta | null;
+  /** Delay optional metadata requests only when a quick preview exists. */
+  upgradeDelayMs?: number;
   /** Optional async upgrade (e.g. every page of a multi-page work). */
   resolvePreviewUrls?(el: Element, signal: AbortSignal): Promise<string[]>;
   /** Explicit full-size URL for the `Z` key. */
@@ -84,7 +86,6 @@ export class PreviewEngine {
     document.addEventListener('mouseover', this.onOver, true);
     document.addEventListener('mouseout', this.onOut, true);
     document.addEventListener('keydown', this.onKey);
-    document.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
   detach(): void {
@@ -93,7 +94,6 @@ export class PreviewEngine {
     document.removeEventListener('mouseover', this.onOver, true);
     document.removeEventListener('mouseout', this.onOut, true);
     document.removeEventListener('keydown', this.onKey);
-    document.removeEventListener('wheel', this.onWheel);
     this.hide();
   }
 
@@ -179,34 +179,54 @@ export class PreviewEngine {
 
   show(thumb: Element): void {
     const urls = this.adapter.getPreviewUrls(thumb);
-    if (!urls.length) return;
+    this.armed = null;
+    if (!urls.length && !this.adapter.resolvePreviewUrls) return;
     const gen = ++this.generation;
     const workId = this.adapter.getWorkId(thumb);
+    if (!urls.length && !workId) return;
     const saved = workId ? (this.indexRecord.get(workId) ?? 0) : 0;
-    this.showing = { thumb, workId, urls, index: Math.min(saved, urls.length - 1), zoomed: false };
-    this.armed = null;
+    this.showing = { thumb, workId, urls, index: urls.length ? Math.min(saved, urls.length - 1) : 0, zoomed: false };
     const s = this.settings();
     this.img.style.maxHeight = `${s.previewMaxHeight}vh`;
     this.img.style.maxWidth = `${s.previewMaxWidth}vw`;
     this.paintBar();
     this.load();
-    if (this.adapter.resolvePreviewUrls) {
+    const resolveUrls = this.adapter.resolvePreviewUrls;
+    if (resolveUrls) {
       this.upgrade?.abort();
       const ctrl = new AbortController();
       this.upgrade = ctrl;
-      this.adapter
-        .resolvePreviewUrls(thumb, ctrl.signal)
+      const resolve = () => resolveUrls.call(this.adapter, thumb, ctrl.signal);
+      const delay = urls.length ? this.adapter.upgradeDelayMs : 0;
+      const request = delay ? sleep(delay, ctrl.signal).then(() => {
+        if (ctrl.signal.aborted || !this.showing || !this.stillCurrent(this.showing)) return [];
+        return resolve();
+      }) : resolve();
+      request
         .then((more) => {
           const cur = this.showing;
           if (gen !== this.generation || !cur || !this.stillCurrent(cur) || !more.length) return;
           const same = more.length === cur.urls.length && more.every((u, i) => u === cur.urls[i]);
-          if (same) return;
+          if (same) {
+            this.paintBar();
+            return;
+          }
           cur.urls = more;
-          cur.index = Math.min(cur.index, more.length - 1);
+          cur.index = Math.min(urls.length > 1 ? cur.index : saved, more.length - 1);
           this.paintBar();
+          this.syncWheel();
           if (this.img.getAttribute('src') !== more[cur.index]) this.load();
         })
         .catch(() => undefined);
+    }
+  }
+
+  // A non-passive document listener can block normal page scrolling.
+  private syncWheel(): void {
+    if (this.attached && this.visible && (this.showing?.urls.length ?? 0) > 1) {
+      document.addEventListener('wheel', this.onWheel, { passive: false });
+    } else {
+      document.removeEventListener('wheel', this.onWheel);
     }
   }
 
@@ -218,6 +238,7 @@ export class PreviewEngine {
     this.upgrade = null;
     if (this.showing) this.generation++;
     this.showing = null;
+    this.syncWheel();
     this.wrap.hidden = true;
     this.img.removeAttribute('src');
   }
@@ -274,7 +295,9 @@ export class PreviewEngine {
   private onImageLoad(): void {
     const s = this.showing;
     if (!s) return;
+    if (!this.stillCurrent(s)) return this.hide();
     this.wrap.hidden = false;
+    this.syncWheel();
     const r = s.thumb.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;

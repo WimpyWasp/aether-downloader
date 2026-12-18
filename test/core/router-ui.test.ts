@@ -207,6 +207,53 @@ describe('hover preview', () => {
     p.detach();
   });
 
+  it('uses the API immediately when a thumbnail has no recognizable quick URL', async () => {
+    root = createUiRoot();
+    const { li } = grid();
+    const p = new PreviewEngine(root, {
+      selector: 'li', getWorkId: () => '1', getPreviewUrls: () => [], getWorkMeta: () => null,
+      upgradeDelayMs: 350, resolvePreviewUrls: async () => ['cover', 'second'],
+    }, settings, { allowUntrustedEvents: true });
+    p.attach();
+    p.show(li);
+    await Promise.resolve();
+    const image = root.shadow.querySelector('.preview img')!;
+    expect(image.getAttribute('src')).toBe('cover');
+    // happy-dom's WheelEvent extends UIEvent and omits mouse coordinates.
+    const wheel = () => document.dispatchEvent(Object.assign(
+      new WheelEvent('wheel', { deltaY: 1, cancelable: true }), { clientX: 0, clientY: 0 },
+    ));
+    expect(wheel()).toBe(true);
+    image.dispatchEvent(new Event('load'));
+    expect(wheel()).toBe(false);
+    expect(p.state?.index).toBe(1);
+    p.hide();
+    expect(wheel()).toBe(true);
+    p.detach();
+  });
+
+  it('skips optional API requests on brief hovers while loading the quick image immediately', async () => {
+    vi.useFakeTimers();
+    root = createUiRoot();
+    const { li } = grid();
+    const resolvePreviewUrls = vi.fn(async () => ['cover', 'second']);
+    const p = new PreviewEngine(root, {
+      selector: 'li', getWorkId: () => '1', getPreviewUrls: () => ['cover'], getWorkMeta: () => null,
+      upgradeDelayMs: 350, resolvePreviewUrls,
+    }, settings);
+    p.show(li);
+    expect(root.shadow.querySelector('.preview img')?.getAttribute('src')).toBe('cover');
+    await vi.advanceTimersByTimeAsync(300);
+    p.hide();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(resolvePreviewUrls).not.toHaveBeenCalled();
+    p.show(li);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(resolvePreviewUrls).toHaveBeenCalledTimes(1);
+    expect(p.state?.urls).toEqual(['cover', 'second']);
+    p.hide();
+  });
+
   it('drops a stale async upgrade after the hover moved on', async () => {
     root = createUiRoot();
     const { li } = grid();

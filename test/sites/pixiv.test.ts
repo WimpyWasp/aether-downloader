@@ -204,6 +204,13 @@ describe('work resolution', () => {
     expect(api.artworkCache.peek('1')).toBeUndefined();
   });
 
+  it('preserves the Pixiv hash and page in a thumbnail preview', () => {
+    const name = '111-0123456789abcdef0123456789abcdef_p3';
+    const path = 'img-master/img/2024/01/02/03/04/05/';
+    expect(thumbToRegular(`https://i.pximg.net/c/250x250_80_a2/${path}${name}_square1200.jpg`))
+      .toBe(`https://i.pximg.net/${path}${name}_master1200.jpg`);
+  });
+
   it('hover preview uses the regular 1200 px master', () => {
     expect(thumbToRegular('https://i.pximg.net/c/250x250_80_a2/img-master/img/2024/01/02/03/04/05/111_p0_square1200.jpg')).toBe(
       'https://i.pximg.net/img-master/img/2024/01/02/03/04/05/111_p0_master1200.jpg',
