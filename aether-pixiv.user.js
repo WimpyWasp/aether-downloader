@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        AetherDownloader for Pixiv
 // @namespace   https://github.com/WimpyWasp/aether-downloader
-// @version     1.1.1
+// @version     1.2.0
 // @description Original-quality Pixiv archiving through the local aetherd companion: artworks, users, bookmarks and searches, ugoira ZIP + frames, hover preview.
 // @match       https://www.pixiv.net/*
 // @connect     127.0.0.1
@@ -3264,10 +3264,14 @@ ${p.incarnation ?? ""}`;
           this.occluded.add(p.el);
           this.container.append(b);
         }
-        b.className = isComplete(p.status) ? "badge ok" : "badge partial";
-        b.textContent = badgeLabel(p.status);
-        b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
-        b.hidden = this.occluded.has(p.el);
+        const cls = isComplete(p.status) ? "badge ok" : "badge partial";
+        const label = badgeLabel(p.status);
+        const transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
+        const hidden = this.occluded.has(p.el);
+        if (b.className !== cls) b.className = cls;
+        if (b.textContent !== label) b.textContent = label;
+        if (b.style.transform !== transform) b.style.transform = transform;
+        if (b.hidden !== hidden) b.hidden = hidden;
       }
       for (const el of [...this.badges.keys()]) if (!keep.has(el)) this.release(el);
     }
@@ -3317,7 +3321,7 @@ ${p.incarnation ?? ""}`;
         if (this.badges.get(el) !== b) continue;
         if (covered) this.occluded.add(el);
         else this.occluded.delete(el);
-        b.hidden = covered;
+        if (b.hidden !== covered) b.hidden = covered;
       }
     }
   }
@@ -3579,7 +3583,6 @@ ${p.incarnation ?? ""}`;
       document.addEventListener("mouseover", this.onOver, true);
       document.addEventListener("mouseout", this.onOut, true);
       document.addEventListener("keydown", this.onKey);
-      document.addEventListener("wheel", this.onWheel, { passive: false });
     }
     detach() {
       if (!this.attached) return;
@@ -3587,7 +3590,6 @@ ${p.incarnation ?? ""}`;
       document.removeEventListener("mouseover", this.onOver, true);
       document.removeEventListener("mouseout", this.onOut, true);
       document.removeEventListener("keydown", this.onKey);
-      document.removeEventListener("wheel", this.onWheel);
       this.hide();
     }
     thumbOf(node) {
@@ -3662,31 +3664,51 @@ ${p.incarnation ?? ""}`;
     };
     show(thumb) {
       const urls = this.adapter.getPreviewUrls(thumb);
-      if (!urls.length) return;
+      this.armed = null;
+      if (!urls.length && !this.adapter.resolvePreviewUrls) return;
       const gen = ++this.generation;
       const workId = this.adapter.getWorkId(thumb);
+      if (!urls.length && !workId) return;
       const saved = workId ? this.indexRecord.get(workId) ?? 0 : 0;
-      this.showing = { thumb, workId, urls, index: Math.min(saved, urls.length - 1), zoomed: false };
-      this.armed = null;
+      this.showing = { thumb, workId, urls, index: urls.length ? Math.min(saved, urls.length - 1) : 0, zoomed: false };
       const s = this.settings();
       this.img.style.maxHeight = `${s.previewMaxHeight}vh`;
       this.img.style.maxWidth = `${s.previewMaxWidth}vw`;
       this.paintBar();
       this.load();
-      if (this.adapter.resolvePreviewUrls) {
+      const resolveUrls = this.adapter.resolvePreviewUrls;
+      if (resolveUrls) {
         this.upgrade?.abort();
         const ctrl = new AbortController();
         this.upgrade = ctrl;
-        this.adapter.resolvePreviewUrls(thumb, ctrl.signal).then((more) => {
+        const resolve = () => resolveUrls.call(this.adapter, thumb, ctrl.signal);
+        const delay = urls.length ? this.adapter.upgradeDelayMs : 0;
+        const request = delay ? sleep(delay, ctrl.signal).then(() => {
+          if (ctrl.signal.aborted || !this.showing || !this.stillCurrent(this.showing)) return [];
+          return resolve();
+        }) : resolve();
+        request.then((more) => {
           const cur = this.showing;
           if (gen !== this.generation || !cur || !this.stillCurrent(cur) || !more.length) return;
           const same2 = more.length === cur.urls.length && more.every((u, i) => u === cur.urls[i]);
-          if (same2) return;
+          if (same2) {
+            this.paintBar();
+            return;
+          }
           cur.urls = more;
-          cur.index = Math.min(cur.index, more.length - 1);
+          cur.index = Math.min(urls.length > 1 ? cur.index : saved, more.length - 1);
           this.paintBar();
+          this.syncWheel();
           if (this.img.getAttribute("src") !== more[cur.index]) this.load();
         }).catch(() => void 0);
+      }
+    }
+    // A non-passive document listener can block normal page scrolling.
+    syncWheel() {
+      if (this.attached && this.visible && (this.showing?.urls.length ?? 0) > 1) {
+        document.addEventListener("wheel", this.onWheel, { passive: false });
+      } else {
+        document.removeEventListener("wheel", this.onWheel);
       }
     }
     hide() {
@@ -3697,6 +3719,7 @@ ${p.incarnation ?? ""}`;
       this.upgrade = null;
       if (this.showing) this.generation++;
       this.showing = null;
+      this.syncWheel();
       this.wrap.hidden = true;
       this.img.removeAttribute("src");
     }
@@ -3747,7 +3770,9 @@ ${p.incarnation ?? ""}`;
     onImageLoad() {
       const s = this.showing;
       if (!s) return;
+      if (!this.stillCurrent(s)) return this.hide();
       this.wrap.hidden = false;
+      this.syncWheel();
       const r = s.thumb.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
@@ -4088,7 +4113,7 @@ ${p.incarnation ?? ""}`;
     }
     return { ids: visibleIds(doc), source: "visible" };
   }
-  const THUMB_RE = /\/img\/(\d{4}\/\d{2}\/\d{2}\/\d{2}\/\d{2}\/\d{2})\/([1-9]\d{0,11})_p(\d+)/;
+  const THUMB_RE = /\/img\/(\d{4}\/\d{2}\/\d{2}\/\d{2}\/\d{2}\/\d{2})\/([1-9]\d{0,11}(?:-[0-9a-f]{32})?)_p(\d+)/;
   function thumbToRegular(src) {
     const m = THUMB_RE.exec(src);
     return m ? `https://i.pximg.net/img-master/img/${m[1]}/${m[2]}_p${m[3]}_master1200.jpg` : null;
@@ -4209,17 +4234,20 @@ ${p.incarnation ?? ""}`;
       getWorkId: thumbId,
       // Regular 1200 px master; the page's own <img> carries the Pixiv Referer.
       getPreviewUrls: (el) => {
-        const src = el.querySelector("img")?.getAttribute("src");
-        const regular = src ? thumbToRegular(src) : null;
+        const img = el.querySelector("img");
+        const regular = img && (thumbToRegular(img.currentSrc) ?? thumbToRegular(img.src));
         return regular ? [regular] : [];
       },
+      // Let short hovers use just the CDN, leaving API capacity for downloads.
+      upgradeDelayMs: 350,
       resolvePreviewUrls: async (el, signal) => {
         const id = thumbId(el);
         if (!id) return [];
         const b = await api.illust(id, signal);
         if ((b.pageCount ?? 1) <= 1 || b.illustType === 2) return b.urls?.regular ? [b.urls.regular] : [];
-        const pages = await api.pages(id, signal);
-        return pages.map((p) => p.urls.regular).filter((u) => !!u);
+        const pages = await api.pages(id, signal).catch(() => []);
+        const urls = pages.map((p) => p.urls.regular).filter((u) => !!u);
+        return urls.length || !b.urls?.regular ? urls : [b.urls.regular];
       },
       // Synchronous, cache-only (MV3 bug #10).
       getWorkMeta: (el) => {

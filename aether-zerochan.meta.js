@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        AetherDownloader for Zerochan
 // @namespace   https://github.com/WimpyWasp/aether-downloader
-// @version     1.1.1
+// @version     1.2.0
 // @description Full-resolution Zerochan archiving through the local aetherd companion: tag/listing batches, hover preview, daemon folder templates.
 // @match       https://www.zerochan.net/*
 // @connect     127.0.0.1
