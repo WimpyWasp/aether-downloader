@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        AetherDownloader for Pixiv
 // @namespace   https://github.com/WimpyWasp/aether-downloader
-// @version     1.1.0
+// @version     1.1.1
 // @description Original-quality Pixiv archiving through the local aetherd companion: artworks, users, bookmarks and searches, ugoira ZIP + frames, hover preview.
 // @match       https://www.pixiv.net/*
 // @connect     127.0.0.1
@@ -23,48 +23,6 @@
 
 (function() {
   "use strict";
-  class CollectionControl {
-    controller = new AbortController();
-    signal = this.controller.signal;
-    paused = null;
-    release;
-    pause() {
-      this.paused ??= new Promise((resolve) => this.release = resolve);
-    }
-    resume() {
-      this.paused = null;
-      this.release?.();
-      this.release = void 0;
-    }
-    cancel() {
-      this.controller.abort();
-      this.resume();
-    }
-    checkpoint = async () => {
-      while (this.paused) await this.paused;
-      this.signal.throwIfAborted();
-    };
-  }
-  const DAEMON_API_VERSION = 1;
-  const MIN_DAEMON = "1.1.0";
-  const MAX_WORKS_PER_CHUNK = 25;
-  const MAX_BATCH_BYTES = 200 * 1024;
-  const utf8 = new TextEncoder();
-  const bytes = (value) => utf8.encode(JSON.stringify(value)).length;
-  function packWorks(works, envelope) {
-    let size = bytes({ works: [], ...envelope });
-    const batch = [];
-    for (const work of works) {
-      size += bytes(work) + (batch.length ? 1 : 0);
-      if (size > MAX_BATCH_BYTES) {
-        if (!batch.length) throw new RangeError(`Work ${work.workId} exceeds the 200 KiB request limit.`);
-        break;
-      }
-      batch.push(work);
-      if (batch.length === MAX_WORKS_PER_CHUNK) break;
-    }
-    return batch;
-  }
   class GmRequestError extends Error {
     kind;
     constructor(kind, message) {
@@ -172,6 +130,126 @@
     window.addEventListener("urlchange", handler);
     return () => window.removeEventListener("urlchange", handler);
   }
+  const ACTIVITY_KEY = "activity";
+  const DETAIL_MAX = 300;
+  function sanitizeDetail(s, max = DETAIL_MAX) {
+    let out = s.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+/g, (raw) => {
+      let trail = "";
+      while (raw && ".,;:)]}".includes(raw[raw.length - 1])) {
+        trail = raw[raw.length - 1] + trail;
+        raw = raw.slice(0, -1);
+      }
+      try {
+        const u = new URL(raw);
+        return `${u.protocol}//${u.host}${u.pathname}${trail}`;
+      } catch {
+        return `${raw.split("://")[0]}://<invalid>${trail}`;
+      }
+    });
+    out = out.replace(/([a-zA-Z]:[\\/]+(?:users|documents and settings)[\\/]+)[^\\/\s"']+/gi, "$1<user>");
+    out = out.replace(/(\/(?:home|Users)\/)[^/\s"']+/g, "$1<user>");
+    return out.length > max ? `${out.slice(0, max - 1)}…` : out;
+  }
+  function load() {
+    const v = getValue(ACTIVITY_KEY, null);
+    return Array.isArray(v) ? v : [];
+  }
+  let seq = 0;
+  class ActivityLog {
+    constructor(site, now = Date.now) {
+      this.site = site;
+      this.now = now;
+    }
+    /** Newest last. */
+    list() {
+      return load();
+    }
+    get(id) {
+      return load().find((e) => e.id === id);
+    }
+    add(e) {
+      const t = this.now();
+      const id = `${t.toString(36)}-${(seq++).toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const entry = { id, t, site: this.site, ...clean(e) };
+      const all = load();
+      all.push(entry);
+      setValue(ACTIVITY_KEY, all.slice(-200));
+      return id;
+    }
+    /** Read-modify-write of the current stored list (other tabs may have written). */
+    update(id, patch) {
+      const all = load();
+      const i = all.findIndex((e) => e.id === id);
+      if (i < 0) return;
+      all[i] = { ...all[i], ...clean(patch), u: this.now() };
+      setValue(ACTIVITY_KEY, all);
+    }
+    clear() {
+      setValue(ACTIVITY_KEY, []);
+    }
+    /** Plain-text export for Copy (newest first). */
+    text() {
+      return load().slice().reverse().map(formatEntry).join("\n");
+    }
+  }
+  function formatEntry(e) {
+    const when = new Date(e.t).toISOString().replace("T", " ").slice(0, 19);
+    const parts = [when, e.site, `#${e.workId}`, e.action, e.outcome];
+    if (e.jobId) parts.push(`job ${e.jobId.slice(0, 8)}`);
+    if (e.code) parts.push(e.code);
+    let line = parts.join(" · ");
+    if (e.detail) line += ` — ${e.detail}`;
+    return line;
+  }
+  function clean(e) {
+    const out = { ...e };
+    if (out.detail !== void 0) out.detail = sanitizeDetail(String(out.detail));
+    if (out.code !== void 0) out.code = sanitizeDetail(String(out.code), 64);
+    if (out.workId !== void 0) out.workId = String(out.workId).slice(0, 32);
+    return out;
+  }
+  class CollectionControl {
+    controller = new AbortController();
+    signal = this.controller.signal;
+    paused = null;
+    release;
+    pause() {
+      this.paused ??= new Promise((resolve) => this.release = resolve);
+    }
+    resume() {
+      this.paused = null;
+      this.release?.();
+      this.release = void 0;
+    }
+    cancel() {
+      this.controller.abort();
+      this.resume();
+    }
+    checkpoint = async () => {
+      while (this.paused) await this.paused;
+      this.signal.throwIfAborted();
+    };
+  }
+  const DAEMON_API_VERSION = 1;
+  const MIN_DAEMON = "1.1.0";
+  const MAX_WORKS_PER_CHUNK = 25;
+  const MAX_BATCH_BYTES = 200 * 1024;
+  const utf8 = new TextEncoder();
+  const bytes = (value) => utf8.encode(JSON.stringify(value)).length;
+  function packWorks(works, envelope) {
+    let size = bytes({ works: [], ...envelope });
+    const batch = [];
+    for (const work of works) {
+      size += bytes(work) + (batch.length ? 1 : 0);
+      if (size > MAX_BATCH_BYTES) {
+        if (!batch.length) throw new RangeError(`Work ${work.workId} exceeds the 200 KiB request limit.`);
+        break;
+      }
+      batch.push(work);
+      if (batch.length === MAX_WORKS_PER_CHUNK) break;
+    }
+    return batch;
+  }
   const STATE_LABEL = {
     unpaired: "Not paired",
     sleeping: "Asleep",
@@ -208,11 +286,18 @@
   }
   const PING_TIMEOUT_MS = 1500;
   const API_TIMEOUT_MS = 1e4;
+  const IDLE_HEADER = "x-aether-idle-remaining";
+  const LEGACY_IDLE_MS = 15 * 6e4;
+  const IDLE_MARGIN_MS = 6e4;
+  function isPassivePath(method, path) {
+    return method === "GET" && (path === "/v1/jobs" || path.startsWith("/v1/jobs?"));
+  }
   class DaemonClient {
-    constructor(site, config, transport = gmRequest) {
+    constructor(site, config, transport = gmRequest, now = () => Date.now()) {
       this.site = site;
       this.config = config;
       this.transport = transport;
+      this.now = now;
       this.stateValue = config().token ? "sleeping" : "unpaired";
       this.lastPairing = this.pairingKey();
     }
@@ -237,6 +322,15 @@
     activeProbes = 0;
     /** Bumped on pairing change; active probes are counted per pairing. */
     probeEpoch = 0;
+    /**
+     * Epoch ms after which the daemon may have idle-exited (Infinity: idle
+     * shutdown is off; null: unknown). From the daemon's idle header, or for
+     * an older daemon without it, LEGACY_IDLE_MS after the last idle-resetting
+     * success (or a job poll that saw active jobs, which keep it awake).
+     */
+    idleDeadlineValue = null;
+    /** The current daemon sends the idle header. */
+    idleHeaderSeen = false;
     lastPairing;
     pairingKey() {
       const { port, token } = this.config();
@@ -284,11 +378,43 @@ ${token}`;
       this.listeners.add(cb);
       return () => this.listeners.delete(cb);
     }
+    get idleDeadline() {
+      return this.idleDeadlineValue;
+    }
+    /**
+     * Record the daemon's remaining idle time (ms, or 'off'). Exposed for the
+     * response paths below and for tests.
+     */
+    noteIdleRemaining(v) {
+      this.idleHeaderSeen = true;
+      this.idleDeadlineValue = v === "off" ? Infinity : this.now() + Math.max(0, v);
+    }
+    /** Read the idle header; older daemons fall back to activity timing. */
+    noteIdle(res, active) {
+      const h2 = res.headers[IDLE_HEADER];
+      if (h2 === "off") return this.noteIdleRemaining("off");
+      if (h2 !== void 0 && /^\d+$/.test(h2)) return this.noteIdleRemaining(Number(h2));
+      if (this.idleHeaderSeen) return;
+      if (active && res.status >= 200 && res.status < 300) this.idleDeadlineValue = this.now() + LEGACY_IDLE_MS;
+    }
+    /**
+     * The state says ready, but the daemon may have idle-exited since: a click
+     * should wake it in the gesture first (a false positive costs one launch
+     * of the wake handler, which exits at once when the daemon is up).
+     */
+    idleStale() {
+      if (this.stateValue !== "ready") return false;
+      const d = this.idleDeadlineValue;
+      if (d === null) return true;
+      return this.now() >= d - IDLE_MARGIN_MS;
+    }
     /** Call after the token changes (no-op when token and port are unchanged). */
     pairingChanged() {
       const key = this.pairingKey();
       if (key === this.lastPairing) return;
       this.lastPairing = key;
+      this.idleDeadlineValue = null;
+      this.idleHeaderSeen = false;
       this.verified = false;
       this.version = null;
       this.incarnation = null;
@@ -314,8 +440,8 @@ ${token}`;
         return "unpaired";
       }
       const pairing = this.pairingKey();
-      const seq = ++this.probeSeq;
-      const superseded = () => seq < this.lastAppliedSeq;
+      const seq2 = ++this.probeSeq;
+      const superseded = () => seq2 < this.lastAppliedSeq;
       const yieldToActive = () => !!opts.passive && this.activeProbes > 0;
       const epoch = this.probeEpoch;
       const done = () => {
@@ -336,7 +462,7 @@ ${token}`;
         if (superseded()) return this.stateValue;
         if (yieldToActive()) return "sleeping";
         if (opts.passive && this.stateValue === "waking") return "sleeping";
-        this.lastAppliedSeq = seq;
+        this.lastAppliedSeq = seq2;
         this.setState("sleeping");
         this.firePing("sleeping");
         return "sleeping";
@@ -344,10 +470,14 @@ ${token}`;
       done();
       if (pairing !== this.pairingKey()) return this.stateValue;
       const { state: next, identity } = this.classifyPing(res);
+      if (identity) {
+        if (identity.incarnation !== this.incarnation) this.idleHeaderSeen = false;
+        this.noteIdle(res, !opts.passive);
+      }
       if (superseded()) return this.stateValue;
       if (yieldToActive()) return next;
       if (opts.passive && this.stateValue === "waking" && next === "sleeping") return next;
-      this.lastAppliedSeq = seq;
+      this.lastAppliedSeq = seq2;
       if (identity) this.setVerified(true, identity.version, identity.incarnation);
       else this.setVerified(false);
       this.setState(next);
@@ -418,6 +548,7 @@ ${token}`;
         throw new DaemonError("asleep", "daemon asleep");
       }
       if (pairing !== this.pairingKey()) throw new DaemonError("auth", "pairing changed");
+      if (res.status !== 401) this.noteIdle(res, !isPassivePath(method, path));
       if (res.status === 401) {
         this.setVerified(false);
         this.setState("auth_error");
@@ -475,6 +606,7 @@ ${token}`;
         await this.ping({ passive: true });
         return { ok: false, kind: "auth" };
       }
+      this.noteIdle(res, false);
       if (res.status === 404) return { ok: false, kind: "unsupported" };
       if (res.status === 422) return { ok: false, kind: "invalid" };
       if (res.status >= 500) {
@@ -500,14 +632,18 @@ ${token}`;
     createJob(id, req) {
       return this.call("PUT", `/v1/jobs/${encodeURIComponent(id)}`, req);
     }
-    putChunk(id, seq, req) {
-      return this.call("PUT", `/v1/jobs/${encodeURIComponent(id)}/chunks/${seq}`, req);
+    putChunk(id, seq2, req) {
+      return this.call("PUT", `/v1/jobs/${encodeURIComponent(id)}/chunks/${seq2}`, req);
     }
     action(id, req) {
       return this.call("POST", `/v1/jobs/${encodeURIComponent(id)}/actions`, req);
     }
-    listJobs(since) {
-      return this.call("GET", `/v1/jobs?since=${since}`, void 0, 5e3);
+    async listJobs(since) {
+      const r = await this.call("GET", `/v1/jobs?since=${since}`, void 0, 5e3);
+      if (!this.idleHeaderSeen && r?.jobs?.some((j) => !j.canceled && (j.status === "collecting" || j.status === "running"))) {
+        this.idleDeadlineValue = this.now() + LEGACY_IDLE_MS;
+      }
+      return r;
     }
     getJob(id, summary = false) {
       return this.call("GET", `/v1/jobs/${encodeURIComponent(id)}${summary ? "?summary=1" : ""}`);
@@ -842,12 +978,12 @@ ${token}`;
     async sendChunk(batch) {
       const job = this.require();
       this.inflight ??= { seq: job.nextSeq, body: structuredClone(batch) };
-      const { seq, body } = this.inflight;
+      const { seq: seq2, body } = this.inflight;
       await this.checkpoint?.();
-      const receipt = await this.client.putChunk(job.id, seq, body);
+      const receipt = await this.client.putChunk(job.id, seq2, body);
       this.inflight = null;
       this.pending.splice(0, body.works.length);
-      job.nextSeq = seq + 1;
+      job.nextSeq = seq2 + 1;
       if (body.cursor !== void 0) job.cursor = body.cursor;
       if (this.store?.load()?.id === job.id) this.store.save(job);
       return receipt;
@@ -910,7 +1046,11 @@ ${token}`;
       const left = deadline - now();
       if (left <= 0) break;
       const s = await client.ping({ timeoutMs: Math.min(1500, Math.max(200, left)) });
-      if (s === "ready" || s === "auth_error" || s === "version_mismatch" || s === "unpaired") return s;
+      if (s === "ready") {
+        client.setState("ready");
+        return s;
+      }
+      if (s === "auth_error" || s === "version_mismatch" || s === "unpaired") return s;
       client.setState(s === "starting" ? "starting" : "waking");
       opts.onProgress?.(client.state);
       if (deadline - now() <= 0) break;
@@ -919,19 +1059,30 @@ ${token}`;
     client.setState("unreachable");
     return "unreachable";
   }
+  const wakes = /* @__PURE__ */ new WeakMap();
+  function sharedWait(client, opts) {
+    let p = wakes.get(client);
+    if (!p) {
+      p = waitUntilReady(client, opts).finally(() => wakes.delete(client));
+      wakes.set(client, p);
+    }
+    return p;
+  }
   function runWithDaemon(client, root, opts, task) {
     const s = client.state;
     if (s === "unpaired" || s === "auth_error") {
+      opts.onOutcome?.(s);
       opts.onNeedsPairing();
       return Promise.resolve(void 0);
     }
     let ready;
-    if (s === "sleeping" || s === "unreachable") {
+    const stale = s === "ready" && client.idleStale();
+    if ((s === "sleeping" || s === "unreachable" || stale) && !wakes.has(client)) {
       triggerWakeSync(root);
       client.setState("waking");
-      ready = waitUntilReady(client, opts);
-    } else if (s === "waking" || s === "starting") {
-      ready = waitUntilReady(client, opts);
+      ready = sharedWait(client, opts);
+    } else if (s === "waking" || s === "starting" || s === "sleeping" || s === "unreachable" || stale) {
+      ready = sharedWait(client, opts);
     } else if (s === "version_mismatch") {
       ready = Promise.resolve("version_mismatch");
     } else {
@@ -1071,7 +1222,11 @@ ${token}`;
       this.status.addEventListener("click", () => onStatusClick());
       this.action = h("button", { type: "button", class: "dock-action", hidden: true });
       this.action.addEventListener("click", (e) => {
-        if (!isUserActivation(e, this.opts) || !this.onAction) return;
+        if (!isUserActivation(e, this.opts)) return;
+        if (!this.onAction) {
+          this.onMiss?.();
+          return;
+        }
         this.onAction(e);
       });
       this.hudSlot = h("div", { class: "dock-hud" });
@@ -1099,6 +1254,8 @@ ${token}`;
     owner = null;
     onAction = null;
     unsubs;
+    /** A real click reached the action while no route owned it (SPA navigation). */
+    onMiss = null;
     paint() {
       const s = this.client.state;
       this.status.dataset["state"] = s;
@@ -1189,10 +1346,11 @@ ${token}`;
       const terminal = job ? isTerminal(job) : false;
       const counter = (n, label) => h("div", {}, h("b", {}, String(n)), h("span", {}, label));
       const title = h("div", { class: "hud-title" }, h("span", {}, model.title), h("span", {}, job?.paused ? "Paused" : terminal ? "Done" : model.phase === "asleep" ? "Asleep" : ""));
-      const counters = h("div", { class: "hud-counters" }, counter(discovered, "discovered"), counter(accepted, "accepted"), counter(saved, "saved"), counter(needs, "need browser"));
+      const counters = h("div", { class: "hud-counters" }, counter(discovered, "discovered"), counter(accepted, "accepted"), counter(saved, "saved"), counter(skipped, "skipped"), counter(needs, "need browser"));
       const bar = h("div", { class: "hud-bar" }, h("i", { style: `width:${pct}%` }));
       const notes = [];
       if (model.phase === "asleep") notes.push(h("div", { class: "hud-note warn" }, "Daemon asleep — accepted work is safe; wake it to continue."));
+      if (model.pending) notes.push(h("div", { class: "hud-note warn" }, `${model.pending} download${model.pending === 1 ? "" : "s"} waiting for the daemon (dropped after 10 min or on re-pair).`));
       else if (sealed) {
         notes.push(h("div", { class: "hud-note ok" }, "You can close this tab."));
         if (needs > 0) notes.push(h("div", { class: "hud-note warn" }, `${needs} file${needs === 1 ? "" : "s"} need the browser to repair.`));
@@ -1372,6 +1530,37 @@ ${token}`;
     });
     return m;
   }
+  function activitySection(log) {
+    const pre = h("pre", { class: "activity-log", tabindex: "0", "aria-label": "Activity log" });
+    const status = h("p", { class: "hint" });
+    const paint = () => {
+      pre.textContent = log.text() || "No downloads yet.";
+    };
+    paint();
+    const copy = button("Copy", () => {
+      const text = log.text();
+      const done = (ok) => {
+        status.textContent = ok ? "Copied." : "Copy failed: select the text above and copy it.";
+      };
+      try {
+        void navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
+      } catch {
+        done(false);
+      }
+    });
+    const clear = button("Clear", () => {
+      log.clear();
+      paint();
+      status.textContent = "Cleared.";
+    }, "btn-danger");
+    return [
+      h("h2", {}, "Activity log"),
+      h("p", { class: "hint" }, "Your recent download clicks and what happened to them. It holds no token, titles, tags or page addresses."),
+      pre,
+      h("div", { class: "hud-actions" }, copy, clear),
+      status
+    ];
+  }
   function openSettingsModal(root, opts) {
     const s = opts.store.get();
     const num = (key, label, min, max) => {
@@ -1398,17 +1587,17 @@ ${token}`;
     const preview = h("pre", {}, "—");
     const tplStatus = h("p", { class: "hint" });
     let debounce = null;
-    let seq = 0;
+    let seq2 = 0;
     const runPreview = () => {
       const work = opts.sampleWork();
       if (!work || opts.client.state !== "ready") return;
-      const mine = ++seq;
+      const mine = ++seq2;
       opts.client.plan({ works: [work], options: { template: tplInput.value } }).then((p) => {
-        if (mine !== seq) return;
+        if (mine !== seq2) return;
         preview.textContent = (p.items ?? []).map((i) => `${i.path}  [${i.status}]`).join("\n") || "—";
         tplStatus.textContent = "";
       }).catch((err) => {
-        if (mine !== seq) return;
+        if (mine !== seq2) return;
         preview.textContent = "—";
         tplStatus.textContent = err instanceof DaemonError && err.body ? `${err.code}: ${String(err.body["detail"] ?? "")}` : "Preview unavailable";
         tplStatus.classList.add("error-text");
@@ -1477,7 +1666,8 @@ ${token}`;
         h("p", { class: "hint" }, "Live path preview:"),
         preview,
         tplStatus,
-        h("div", { class: "hud-actions" }, gatedButton("Save template", () => saveTemplate(false), opts), gatedButton("Reset to default", () => saveTemplate(true), opts))
+        h("div", { class: "hud-actions" }, gatedButton("Save template", () => saveTemplate(false), opts), gatedButton("Reset to default", () => saveTemplate(true), opts)),
+        ...opts.activity ? activitySection(opts.activity) : []
       ],
       actions: [
         button("Pairing…", () => opts.openPairing()),
@@ -1528,7 +1718,7 @@ ${token}`;
       });
     });
   }
-  const css = "/* AetherDownloader userscript UI. Lives ONLY inside the closed ShadowRoot\n   (imported with ?inline into a <style> there), so nothing leaks into the\n   host page. Palette, surfaces, shadows and keyframes ported from the MV3\n   Tailwind theme (src/styles/input.css) without Tailwind/Preflight. */\n\n:host {\n  all: initial;\n  position: fixed;\n  top: 0;\n  left: 0;\n  width: 0;\n  height: 0;\n  z-index: 2147483647;\n}\n\n/* Design tokens live inside the shadow tree. Page CSS can override :host\n   (e.g. swap --font for a unicode-range probe font), but not these. */\n.layer,\n.sr-only {\n  --aether-50: oklch(0.97 0.01 280);\n  --aether-100: oklch(0.93 0.03 280);\n  --aether-200: oklch(0.86 0.06 280);\n  --aether-300: oklch(0.76 0.1 280);\n  --aether-400: oklch(0.65 0.16 280);\n  --aether-500: oklch(0.55 0.2 280);\n  --aether-600: oklch(0.47 0.22 280);\n  --aether-700: oklch(0.4 0.2 280);\n  --aether-800: oklch(0.33 0.16 280);\n  --aether-900: oklch(0.27 0.12 280);\n  --surface-glass: oklch(0.15 0.02 280 / 0.78);\n  --surface-glass-hover: oklch(0.2 0.03 280 / 0.85);\n  --surface-overlay: oklch(0.1 0.01 280 / 0.9);\n  --accent-green: oklch(0.72 0.19 155);\n  --accent-amber: oklch(0.8 0.16 80);\n  --accent-red: oklch(0.65 0.22 25);\n  --shadow-glass: 0 8px 32px oklch(0 0 0 / 0.3);\n  --shadow-fab: 0 4px 20px oklch(0.55 0.2 280 / 0.4);\n  --radius: 12px;\n  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;\n}\n\n*,\n*::before,\n*::after {\n  box-sizing: border-box;\n}\n\n.layer {\n  position: fixed;\n  inset: 0;\n  pointer-events: none;\n  font: 13px/1.4 var(--font);\n  color: var(--aether-50);\n}\n\n.sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip: rect(0 0 0 0);\n  white-space: nowrap;\n}\n\n/* ─── Buttons ─────────────────────────────────────────────── */\n\nbutton,\n.btn {\n  pointer-events: auto;\n  font: inherit;\n  color: var(--aether-50);\n  background: var(--surface-glass);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  border-radius: 8px;\n  padding: 5px 10px;\n  cursor: pointer;\n  transition: background 0.15s ease, transform 0.15s ease, opacity 0.15s ease;\n}\nbutton:hover {\n  background: var(--surface-glass-hover);\n}\nbutton:focus-visible,\ninput:focus-visible,\nselect:focus-visible {\n  outline: 2px solid var(--aether-300);\n  outline-offset: 2px;\n}\nbutton:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n.btn-primary {\n  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));\n  border-color: transparent;\n}\n.btn-primary:hover {\n  background: linear-gradient(135deg, var(--aether-500), var(--aether-600));\n}\n.btn-danger {\n  color: var(--accent-red);\n}\n\n/* ─── Floating thumbnail button ───────────────────────────── */\n\n.thumb-btn {\n  position: fixed;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  border: none;\n  border-radius: 8px;\n  font-size: 15px;\n  line-height: 30px;\n  text-align: center;\n  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));\n  box-shadow: 0 2px 8px oklch(0 0 0 / 0.45);\n  animation: scale-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.thumb-btn[hidden] {\n  display: none;\n}\n\n/* ─── Archived badges (first layer child: below everything) ─ */\n\n.badges {\n  position: fixed;\n  inset: 0;\n  pointer-events: none;\n  overflow: hidden;\n}\n.badges.scrolling {\n  visibility: hidden;\n}\n.badge {\n  position: absolute;\n  left: 0;\n  top: 0;\n  height: 18px;\n  min-width: 18px;\n  padding: 0 5px;\n  border-radius: 9px;\n  font: 600 11px/18px var(--font);\n  text-align: center;\n  color: oklch(0.15 0.02 280);\n  pointer-events: none;\n  box-shadow: 0 1px 4px oklch(0 0 0 / 0.45);\n}\n.badge[hidden] {\n  display: none;\n}\n.badge.ok {\n  background: var(--accent-green);\n}\n.badge.partial {\n  background: var(--accent-amber);\n}\n\n/* ─── Dock: HUD above one [status | action] pill ──────────── */\n\n.dock {\n  position: fixed;\n  left: 50%;\n  bottom: 16px;\n  transform: translateX(-50%);\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 8px;\n  max-width: calc(100vw - 16px);\n  pointer-events: none;\n}\n.dock-hud {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n}\n.dock-pill {\n  display: flex;\n  align-items: stretch;\n  pointer-events: auto;\n  border-radius: 999px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  box-shadow: var(--shadow-fab);\n  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.dock-pill > button {\n  border: none;\n  border-radius: 0;\n  background: transparent;\n  padding: 8px 14px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dock-pill > button:first-child {\n  border-radius: 999px 0 0 999px;\n}\n.dock-pill > button:last-child {\n  border-radius: 0 999px 999px 0;\n}\n.dock-pill > .dock-status:has(+ .dock-action[hidden]) {\n  border-radius: 999px;\n}\n.dock-pill > .dock-status {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 168px;\n  font-size: 12px;\n  color: var(--aether-100);\n}\n.dock-label {\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dock-dot {\n  flex: none;\n  width: 8px;\n  height: 8px;\n  border-radius: 50%;\n  background: var(--aether-300);\n}\n.dock-status[data-state='ready'] .dock-dot {\n  background: var(--accent-green);\n}\n.dock-status[data-state='waking'] .dock-dot,\n.dock-status[data-state='starting'] .dock-dot {\n  background: var(--accent-amber);\n}\n.dock-status[data-state='auth_error'] .dock-dot,\n.dock-status[data-state='version_mismatch'] .dock-dot,\n.dock-status[data-state='unreachable'] .dock-dot {\n  background: var(--accent-red);\n}\n.dock-status[data-state='unpaired'] .dock-dot,\n.dock-status[data-state='sleeping'] .dock-dot {\n  background: var(--aether-400);\n}\n/* Known daemon older than MIN_DAEMON: link to the latest release. */\n.dock-pill > .dock-outdated {\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  padding: 8px 14px;\n  white-space: nowrap;\n  font-size: 12px;\n  font-weight: 600;\n  color: var(--accent-amber);\n  text-decoration: none;\n  border-left: 1px solid oklch(1 0 0 / 0.12);\n  border-radius: 0 999px 999px 0;\n}\n.dock-pill > .dock-outdated:hover {\n  background: var(--surface-glass-hover);\n  text-decoration: underline;\n}\n.dock-pill > .dock-outdated:focus-visible {\n  outline: 2px solid var(--aether-300);\n  outline-offset: 2px;\n}\n.dock-pill:has(> .dock-outdated) > .dock-status {\n  border-radius: 999px 0 0 999px;\n}\n/* Fixed geometry: a label change never moves or resizes the action. */\n.dock-pill > .dock-action {\n  width: 248px;\n  font-weight: 600;\n  text-align: left;\n  border-left: 1px solid oklch(1 0 0 / 0.12);\n  background: linear-gradient(135deg, var(--aether-500), var(--aether-700));\n}\n.dock-pill > .dock-action:hover {\n  background: linear-gradient(135deg, var(--aether-400), var(--aether-600));\n}\n.dock-pill > .dock-action[hidden] {\n  display: none;\n}\n@media (max-width: 600px) {\n  .dock-pill > button {\n    padding: 6px 10px;\n  }\n  .dock-pill > .dock-status {\n    width: 112px;\n  }\n  .dock-pill > .dock-action {\n    width: 168px;\n  }\n  .dock .hud {\n    width: min(320px, calc(100vw - 16px));\n  }\n}\n\n/* ─── HUD (in-flow inside the dock) ───────────────────────── */\n\n.hud {\n  width: 320px;\n  padding: 12px 14px;\n  pointer-events: auto;\n  border-radius: var(--radius);\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.1);\n  box-shadow: var(--shadow-glass);\n  backdrop-filter: blur(12px);\n  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.hud-title {\n  display: flex;\n  justify-content: space-between;\n  gap: 8px;\n  font-weight: 600;\n  margin-bottom: 6px;\n}\n.hud-counters {\n  display: grid;\n  grid-template-columns: repeat(4, 1fr);\n  gap: 4px;\n  text-align: center;\n  margin: 6px 0;\n}\n.hud-counters b {\n  display: block;\n  font-size: 16px;\n}\n.hud-counters span {\n  font-size: 11px;\n  color: var(--aether-200);\n}\n.hud-bar {\n  height: 4px;\n  border-radius: 2px;\n  background: oklch(1 0 0 / 0.1);\n  overflow: hidden;\n}\n.hud-bar > i {\n  display: block;\n  height: 100%;\n  width: 0;\n  background: linear-gradient(90deg, var(--aether-400), var(--accent-green));\n  transition: width 0.3s ease;\n}\n.hud-note {\n  margin-top: 6px;\n  font-size: 12px;\n  color: var(--aether-200);\n}\n.hud-note.ok {\n  color: var(--accent-green);\n}\n.hud-note.warn {\n  color: var(--accent-amber);\n}\n.hud-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 8px;\n}\n.hud-actions button {\n  font-size: 12px;\n  padding: 3px 8px;\n}\n\n/* ─── Toasts (top-right; never overlaps the dock) ─────────── */\n\n.toasts {\n  position: fixed;\n  top: 16px;\n  right: 16px;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  max-width: 360px;\n}\n.toast {\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  padding: 10px 14px;\n  border-radius: var(--radius);\n  background: var(--surface-overlay);\n  border-left: 3px solid var(--aether-400);\n  box-shadow: var(--shadow-glass);\n  animation: toast-in 0.4s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.toast.success {\n  border-left-color: var(--accent-green);\n}\n.toast.error {\n  border-left-color: var(--accent-red);\n}\n.toast.warn {\n  border-left-color: var(--accent-amber);\n}\n.toast.leaving {\n  animation: toast-out 0.3s ease-in forwards;\n}\n\n/* ─── Modal ───────────────────────────────────────────────── */\n\n.backdrop {\n  position: fixed;\n  inset: 0;\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  background: oklch(0 0 0 / 0.55);\n  animation: fade-in 0.2s ease-out;\n}\n.modal {\n  width: min(520px, calc(100vw - 32px));\n  max-height: calc(100vh - 64px);\n  overflow: auto;\n  padding: 18px 20px;\n  border-radius: 16px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  box-shadow: var(--shadow-glass);\n  animation: scale-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.modal h2 {\n  margin: 0 0 12px;\n  font-size: 16px;\n}\n.modal p {\n  margin: 6px 0;\n}\n.modal code,\n.modal pre {\n  font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;\n  background: oklch(0 0 0 / 0.35);\n  border-radius: 6px;\n  padding: 2px 6px;\n}\n.modal pre {\n  padding: 8px 10px;\n  white-space: pre-wrap;\n  word-break: break-all;\n  max-height: 180px;\n  overflow: auto;\n}\n.field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  margin: 10px 0;\n}\n.field.row {\n  flex-direction: row;\n  align-items: center;\n  gap: 8px;\n}\n.field label {\n  font-size: 12px;\n  color: var(--aether-200);\n}\ninput,\nselect {\n  pointer-events: auto;\n  font: inherit;\n  color: var(--aether-50);\n  background: oklch(0 0 0 / 0.35);\n  border: 1px solid oklch(1 0 0 / 0.15);\n  border-radius: 8px;\n  padding: 6px 8px;\n}\ninput[type='checkbox'] {\n  width: 16px;\n  height: 16px;\n}\n.hint {\n  font-size: 12px;\n  color: var(--aether-300);\n}\n.error-text {\n  color: var(--accent-red);\n}\n.state-pill {\n  display: inline-block;\n  padding: 1px 8px;\n  border-radius: 999px;\n  font-size: 12px;\n  background: var(--aether-800);\n}\n.state-pill[data-state='ready'] {\n  background: oklch(0.45 0.12 155);\n}\n.state-pill[data-state='auth_error'],\n.state-pill[data-state='unreachable'],\n.state-pill[data-state='version_mismatch'] {\n  background: oklch(0.45 0.15 25);\n}\n.modal-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  margin-top: 16px;\n}\n\n/* ─── Hover preview ───────────────────────────────────────── */\n\n.preview {\n  position: fixed;\n  overflow: hidden;\n  border-radius: 16px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.1);\n  box-shadow: var(--shadow-glass);\n  animation: fade-in 0.2s ease-out;\n}\n.preview[hidden] {\n  display: none;\n}\n.preview img {\n  display: block;\n  object-fit: contain;\n}\n.preview-bar {\n  position: absolute;\n  left: 0;\n  right: 0;\n  bottom: 0;\n  padding: 3px 10px;\n  font-size: 12px;\n  text-align: center;\n  background: oklch(0 0 0 / 0.6);\n}\n\n/* ─── Keyframes ───────────────────────────────────────────── */\n\n@keyframes fade-in {\n  from {\n    opacity: 0;\n  }\n  to {\n    opacity: 1;\n  }\n}\n@keyframes slide-up {\n  from {\n    opacity: 0;\n    transform: translateY(12px);\n  }\n  to {\n    opacity: 1;\n    transform: translateY(0);\n  }\n}\n@keyframes scale-in {\n  from {\n    opacity: 0;\n    transform: scale(0.9);\n  }\n  to {\n    opacity: 1;\n    transform: scale(1);\n  }\n}\n@keyframes toast-in {\n  from {\n    opacity: 0;\n    transform: translateX(100%);\n  }\n  to {\n    opacity: 1;\n    transform: translateX(0);\n  }\n}\n@keyframes toast-out {\n  from {\n    opacity: 1;\n    transform: translateX(0);\n  }\n  to {\n    opacity: 0;\n    transform: translateX(100%);\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  * {\n    animation: none !important;\n    transition: none !important;\n  }\n}\n";
+  const css = "/* AetherDownloader userscript UI. Lives ONLY inside the closed ShadowRoot\n   (imported with ?inline into a <style> there), so nothing leaks into the\n   host page. Palette, surfaces, shadows and keyframes ported from the MV3\n   Tailwind theme (src/styles/input.css) without Tailwind/Preflight. */\n\n:host {\n  all: initial;\n  position: fixed;\n  top: 0;\n  left: 0;\n  width: 0;\n  height: 0;\n  z-index: 2147483647;\n}\n\n/* Design tokens live inside the shadow tree. Page CSS can override :host\n   (e.g. swap --font for a unicode-range probe font), but not these. */\n.layer,\n.sr-only {\n  --aether-50: oklch(0.97 0.01 280);\n  --aether-100: oklch(0.93 0.03 280);\n  --aether-200: oklch(0.86 0.06 280);\n  --aether-300: oklch(0.76 0.1 280);\n  --aether-400: oklch(0.65 0.16 280);\n  --aether-500: oklch(0.55 0.2 280);\n  --aether-600: oklch(0.47 0.22 280);\n  --aether-700: oklch(0.4 0.2 280);\n  --aether-800: oklch(0.33 0.16 280);\n  --aether-900: oklch(0.27 0.12 280);\n  --surface-glass: oklch(0.15 0.02 280 / 0.78);\n  --surface-glass-hover: oklch(0.2 0.03 280 / 0.85);\n  --surface-overlay: oklch(0.1 0.01 280 / 0.9);\n  --accent-green: oklch(0.72 0.19 155);\n  --accent-amber: oklch(0.8 0.16 80);\n  --accent-red: oklch(0.65 0.22 25);\n  --shadow-glass: 0 8px 32px oklch(0 0 0 / 0.3);\n  --shadow-fab: 0 4px 20px oklch(0.55 0.2 280 / 0.4);\n  --radius: 12px;\n  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;\n}\n\n*,\n*::before,\n*::after {\n  box-sizing: border-box;\n}\n\n.layer {\n  position: fixed;\n  inset: 0;\n  pointer-events: none;\n  font: 13px/1.4 var(--font);\n  color: var(--aether-50);\n}\n\n.sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip: rect(0 0 0 0);\n  white-space: nowrap;\n}\n\n/* ─── Buttons ─────────────────────────────────────────────── */\n\nbutton,\n.btn {\n  pointer-events: auto;\n  font: inherit;\n  color: var(--aether-50);\n  background: var(--surface-glass);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  border-radius: 8px;\n  padding: 5px 10px;\n  cursor: pointer;\n  transition: background 0.15s ease, transform 0.15s ease, opacity 0.15s ease;\n}\nbutton:hover {\n  background: var(--surface-glass-hover);\n}\nbutton:focus-visible,\ninput:focus-visible,\nselect:focus-visible {\n  outline: 2px solid var(--aether-300);\n  outline-offset: 2px;\n}\nbutton:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n.btn-primary {\n  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));\n  border-color: transparent;\n}\n.btn-primary:hover {\n  background: linear-gradient(135deg, var(--aether-500), var(--aether-600));\n}\n.btn-danger {\n  color: var(--accent-red);\n}\n\n/* ─── Floating thumbnail button ───────────────────────────── */\n\n.thumb-btn {\n  position: fixed;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  border: none;\n  border-radius: 8px;\n  font-size: 15px;\n  line-height: 30px;\n  text-align: center;\n  background: linear-gradient(135deg, var(--aether-600), var(--aether-700));\n  box-shadow: 0 2px 8px oklch(0 0 0 / 0.45);\n  animation: scale-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.thumb-btn[hidden] {\n  display: none;\n}\n\n/* ─── Archived badges (first layer child: below everything) ─ */\n\n.badges {\n  position: fixed;\n  inset: 0;\n  pointer-events: none;\n  overflow: hidden;\n}\n.badges.scrolling {\n  visibility: hidden;\n}\n.badge {\n  position: absolute;\n  left: 0;\n  top: 0;\n  height: 18px;\n  min-width: 18px;\n  padding: 0 5px;\n  border-radius: 9px;\n  font: 600 11px/18px var(--font);\n  text-align: center;\n  color: oklch(0.15 0.02 280);\n  pointer-events: none;\n  box-shadow: 0 1px 4px oklch(0 0 0 / 0.45);\n}\n.badge[hidden] {\n  display: none;\n}\n.badge.ok {\n  background: var(--accent-green);\n}\n.badge.partial {\n  background: var(--accent-amber);\n}\n\n/* ─── Dock: HUD above one [status | action] pill ──────────── */\n\n.dock {\n  position: fixed;\n  left: 50%;\n  bottom: 16px;\n  transform: translateX(-50%);\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 8px;\n  max-width: calc(100vw - 16px);\n  pointer-events: none;\n}\n.dock-hud {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n}\n.dock-pill {\n  display: flex;\n  align-items: stretch;\n  pointer-events: auto;\n  border-radius: 999px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  box-shadow: var(--shadow-fab);\n  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.dock-pill > button {\n  border: none;\n  border-radius: 0;\n  background: transparent;\n  padding: 8px 14px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dock-pill > button:first-child {\n  border-radius: 999px 0 0 999px;\n}\n.dock-pill > button:last-child {\n  border-radius: 0 999px 999px 0;\n}\n.dock-pill > .dock-status:has(+ .dock-action[hidden]) {\n  border-radius: 999px;\n}\n.dock-pill > .dock-status {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 168px;\n  font-size: 12px;\n  color: var(--aether-100);\n}\n.dock-label {\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dock-dot {\n  flex: none;\n  width: 8px;\n  height: 8px;\n  border-radius: 50%;\n  background: var(--aether-300);\n}\n.dock-status[data-state='ready'] .dock-dot {\n  background: var(--accent-green);\n}\n.dock-status[data-state='waking'] .dock-dot,\n.dock-status[data-state='starting'] .dock-dot {\n  background: var(--accent-amber);\n}\n.dock-status[data-state='auth_error'] .dock-dot,\n.dock-status[data-state='version_mismatch'] .dock-dot,\n.dock-status[data-state='unreachable'] .dock-dot {\n  background: var(--accent-red);\n}\n.dock-status[data-state='unpaired'] .dock-dot,\n.dock-status[data-state='sleeping'] .dock-dot {\n  background: var(--aether-400);\n}\n/* Known daemon older than MIN_DAEMON: link to the latest release. */\n.dock-pill > .dock-outdated {\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  padding: 8px 14px;\n  white-space: nowrap;\n  font-size: 12px;\n  font-weight: 600;\n  color: var(--accent-amber);\n  text-decoration: none;\n  border-left: 1px solid oklch(1 0 0 / 0.12);\n  border-radius: 0 999px 999px 0;\n}\n.dock-pill > .dock-outdated:hover {\n  background: var(--surface-glass-hover);\n  text-decoration: underline;\n}\n.dock-pill > .dock-outdated:focus-visible {\n  outline: 2px solid var(--aether-300);\n  outline-offset: 2px;\n}\n.dock-pill:has(> .dock-outdated) > .dock-status {\n  border-radius: 999px 0 0 999px;\n}\n/* Fixed geometry: a label change never moves or resizes the action. */\n.dock-pill > .dock-action {\n  width: 248px;\n  font-weight: 600;\n  text-align: left;\n  border-left: 1px solid oklch(1 0 0 / 0.12);\n  background: linear-gradient(135deg, var(--aether-500), var(--aether-700));\n}\n.dock-pill > .dock-action:hover {\n  background: linear-gradient(135deg, var(--aether-400), var(--aether-600));\n}\n.dock-pill > .dock-action[hidden] {\n  display: none;\n}\n@media (max-width: 600px) {\n  .dock-pill > button {\n    padding: 6px 10px;\n  }\n  .dock-pill > .dock-status {\n    width: 112px;\n  }\n  .dock-pill > .dock-action {\n    width: 168px;\n  }\n  .dock .hud {\n    width: min(320px, calc(100vw - 16px));\n  }\n}\n\n/* ─── HUD (in-flow inside the dock) ───────────────────────── */\n\n.hud {\n  width: 320px;\n  padding: 12px 14px;\n  pointer-events: auto;\n  border-radius: var(--radius);\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.1);\n  box-shadow: var(--shadow-glass);\n  backdrop-filter: blur(12px);\n  animation: slide-up 0.3s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.hud-title {\n  display: flex;\n  justify-content: space-between;\n  gap: 8px;\n  font-weight: 600;\n  margin-bottom: 6px;\n}\n.hud-counters {\n  display: grid;\n  grid-template-columns: repeat(5, 1fr);\n  gap: 4px;\n  text-align: center;\n  margin: 6px 0;\n}\n.hud-counters b {\n  display: block;\n  font-size: 16px;\n}\n.hud-counters span {\n  font-size: 11px;\n  color: var(--aether-200);\n}\n.hud-bar {\n  height: 4px;\n  border-radius: 2px;\n  background: oklch(1 0 0 / 0.1);\n  overflow: hidden;\n}\n.hud-bar > i {\n  display: block;\n  height: 100%;\n  width: 0;\n  background: linear-gradient(90deg, var(--aether-400), var(--accent-green));\n  transition: width 0.3s ease;\n}\n.hud-note {\n  margin-top: 6px;\n  font-size: 12px;\n  color: var(--aether-200);\n}\n.hud-note.ok {\n  color: var(--accent-green);\n}\n.hud-note.warn {\n  color: var(--accent-amber);\n}\n.hud-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 8px;\n}\n.hud-actions button {\n  font-size: 12px;\n  padding: 3px 8px;\n}\n\n/* ─── Toasts (top-right; never overlaps the dock) ─────────── */\n\n.toasts {\n  position: fixed;\n  top: 16px;\n  right: 16px;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  max-width: 360px;\n}\n.toast {\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  padding: 10px 14px;\n  border-radius: var(--radius);\n  background: var(--surface-overlay);\n  border-left: 3px solid var(--aether-400);\n  box-shadow: var(--shadow-glass);\n  animation: toast-in 0.4s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.toast.success {\n  border-left-color: var(--accent-green);\n}\n.toast.error {\n  border-left-color: var(--accent-red);\n}\n.toast.warn {\n  border-left-color: var(--accent-amber);\n}\n.toast.leaving {\n  animation: toast-out 0.3s ease-in forwards;\n}\n.toast {\n  flex-wrap: wrap;\n}\n.toast-msg {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n.toast button.toast-close {\n  padding: 0 6px;\n  background: transparent;\n  border: none;\n  font-size: 16px;\n  line-height: 1;\n  color: var(--aether-200);\n}\n.toast button.toast-details-btn {\n  font-size: 12px;\n  padding: 2px 8px;\n}\n.toast-details {\n  flex-basis: 100%;\n  margin: 4px 0 0;\n  max-height: 160px;\n  overflow: auto;\n  font-size: 11px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n/* ─── Activity log (settings) ─────────────────────────────── */\n\n.activity-log {\n  max-height: 220px;\n  overflow: auto;\n  font-size: 11px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n/* ─── Modal ───────────────────────────────────────────────── */\n\n.backdrop {\n  position: fixed;\n  inset: 0;\n  pointer-events: auto;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  background: oklch(0 0 0 / 0.55);\n  animation: fade-in 0.2s ease-out;\n}\n.modal {\n  width: min(520px, calc(100vw - 32px));\n  max-height: calc(100vh - 64px);\n  overflow: auto;\n  padding: 18px 20px;\n  border-radius: 16px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.12);\n  box-shadow: var(--shadow-glass);\n  animation: scale-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);\n}\n.modal h2 {\n  margin: 0 0 12px;\n  font-size: 16px;\n}\n.modal p {\n  margin: 6px 0;\n}\n.modal code,\n.modal pre {\n  font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;\n  background: oklch(0 0 0 / 0.35);\n  border-radius: 6px;\n  padding: 2px 6px;\n}\n.modal pre {\n  padding: 8px 10px;\n  white-space: pre-wrap;\n  word-break: break-all;\n  max-height: 180px;\n  overflow: auto;\n}\n.field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  margin: 10px 0;\n}\n.field.row {\n  flex-direction: row;\n  align-items: center;\n  gap: 8px;\n}\n.field label {\n  font-size: 12px;\n  color: var(--aether-200);\n}\ninput,\nselect {\n  pointer-events: auto;\n  font: inherit;\n  color: var(--aether-50);\n  background: oklch(0 0 0 / 0.35);\n  border: 1px solid oklch(1 0 0 / 0.15);\n  border-radius: 8px;\n  padding: 6px 8px;\n}\ninput[type='checkbox'] {\n  width: 16px;\n  height: 16px;\n}\n.hint {\n  font-size: 12px;\n  color: var(--aether-300);\n}\n.error-text {\n  color: var(--accent-red);\n}\n.state-pill {\n  display: inline-block;\n  padding: 1px 8px;\n  border-radius: 999px;\n  font-size: 12px;\n  background: var(--aether-800);\n}\n.state-pill[data-state='ready'] {\n  background: oklch(0.45 0.12 155);\n}\n.state-pill[data-state='auth_error'],\n.state-pill[data-state='unreachable'],\n.state-pill[data-state='version_mismatch'] {\n  background: oklch(0.45 0.15 25);\n}\n.modal-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  margin-top: 16px;\n}\n\n/* ─── Hover preview ───────────────────────────────────────── */\n\n.preview {\n  position: fixed;\n  overflow: hidden;\n  border-radius: 16px;\n  background: var(--surface-overlay);\n  border: 1px solid oklch(1 0 0 / 0.1);\n  box-shadow: var(--shadow-glass);\n  animation: fade-in 0.2s ease-out;\n}\n.preview[hidden] {\n  display: none;\n}\n.preview img {\n  display: block;\n  object-fit: contain;\n}\n.preview-bar {\n  position: absolute;\n  left: 0;\n  right: 0;\n  bottom: 0;\n  padding: 3px 10px;\n  font-size: 12px;\n  text-align: center;\n  background: oklch(0 0 0 / 0.6);\n}\n\n/* ─── Keyframes ───────────────────────────────────────────── */\n\n@keyframes fade-in {\n  from {\n    opacity: 0;\n  }\n  to {\n    opacity: 1;\n  }\n}\n@keyframes slide-up {\n  from {\n    opacity: 0;\n    transform: translateY(12px);\n  }\n  to {\n    opacity: 1;\n    transform: translateY(0);\n  }\n}\n@keyframes scale-in {\n  from {\n    opacity: 0;\n    transform: scale(0.9);\n  }\n  to {\n    opacity: 1;\n    transform: scale(1);\n  }\n}\n@keyframes toast-in {\n  from {\n    opacity: 0;\n    transform: translateX(100%);\n  }\n  to {\n    opacity: 1;\n    transform: translateX(0);\n  }\n}\n@keyframes toast-out {\n  from {\n    opacity: 1;\n    transform: translateX(0);\n  }\n  to {\n    opacity: 0;\n    transform: translateX(100%);\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  * {\n    animation: none !important;\n    transition: none !important;\n  }\n}\n";
   const KEY_EVENTS = ["keydown", "keyup", "keypress"];
   function createUiRoot() {
     const host = document.createElement("div");
@@ -1575,6 +1765,7 @@ ${token}`;
       }
     };
   }
+  const MAX_TOASTS = 4;
   class Toaster {
     constructor(root) {
       this.root = root;
@@ -1583,37 +1774,86 @@ ${token}`;
     }
     stack;
     show(message, kind = "info", opts = {}) {
-      const el = h("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" }, h("span", {}, message));
+      const el = h("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" }, h("span", { class: "toast-msg" }, message));
       let closed = false;
+      let timer = null;
       const close = () => {
         if (closed) return;
         closed = true;
+        if (timer !== null) clearTimeout(timer);
         el.classList.add("leaving");
         setTimeout(() => el.remove(), 300);
       };
+      const sticky = () => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        el.dataset["sticky"] = "";
+      };
+      const btn = (label, cls, fn, keepOpen = false, aria) => h("button", {
+        type: "button",
+        class: cls,
+        ...aria ? { "aria-label": aria, title: aria } : {},
+        onclick: ((e) => {
+          if (closed || !isUserActivation(e)) return;
+          if (!keepOpen) close();
+          fn(e);
+        })
+      }, label);
       if (opts.action) {
-        const { label, onClick } = opts.action;
-        el.append(
-          h("button", {
-            type: "button",
-            class: "btn-primary",
-            onclick: ((e) => {
-              if (closed || !isUserActivation(e)) return;
-              close();
-              onClick(e);
-            })
-          }, label)
-        );
+        const { label, onClick, keepOpen } = opts.action;
+        el.append(btn(label, "btn-primary", onClick, keepOpen));
       }
-      this.stack.append(el);
-      while (this.stack.children.length > 4) this.stack.firstElementChild?.remove();
+      if (opts.details) {
+        const read = opts.details;
+        let pre = null;
+        el.append(btn("Details", "toast-details-btn", () => {
+          sticky();
+          if (pre) {
+            pre.remove();
+            pre = null;
+            return;
+          }
+          pre = h("pre", { class: "toast-details" }, read());
+          el.append(pre);
+        }, true));
+      }
       const timeout = opts.timeoutMs ?? (opts.action ? 15e3 : kind === "error" ? 6e3 : 3500);
-      if (timeout > 0) setTimeout(close, timeout);
+      if (timeout <= 0) el.dataset["sticky"] = "";
+      if (timeout <= 0 || kind === "error" || opts.details) el.append(btn("×", "toast-close", () => void 0, false, "Dismiss"));
+      this.stack.append(el);
+      this.evict();
+      if (timeout > 0) timer = setTimeout(close, timeout);
       if (kind === "error") this.root.announce(message);
       return close;
     }
+    /** Keep at most MAX_TOASTS live toasts: the oldest non-sticky goes first. */
+    evict() {
+      const live = () => [...this.stack.children].filter((c) => c instanceof HTMLElement && !c.classList.contains("leaving"));
+      let items = live();
+      while (items.length > MAX_TOASTS) {
+        const victim = items.find((c) => !("sticky" in c.dataset)) ?? items[0];
+        victim.remove();
+        items = live();
+      }
+    }
   }
   const RECOVERY_IDLE_MS = 2 * 6e4;
+  const PENDING_TTL_MS = 10 * 6e4;
+  const PENDING_MAX = 20;
+  function describeError(err) {
+    if (err instanceof DaemonError) {
+      const raw = err.body?.["detail"];
+      const detail = raw === void 0 || raw === null ? "" : sanitizeDetail(typeof raw === "string" ? raw : JSON.stringify(raw));
+      const code = err.code || err.kind;
+      return { code, detail, message: `aetherd: ${code}${detail ? ` — ${detail}` : ""}` };
+    }
+    if (err instanceof RateLimitedError) {
+      return { code: "rate_limited", detail: `until ${new Date(err.until).toLocaleTimeString()}`, message: `Rate limited by the site — paused until ${new Date(err.until).toLocaleTimeString()}.` };
+    }
+    if (err instanceof CollectingJobExistsError) return { code: "collecting_job_exists", detail: "", message: err.message };
+    const msg = sanitizeDetail(err instanceof Error ? err.message : String(err));
+    return { code: err instanceof Error && err.name !== "Error" ? err.name : "error", detail: msg, message: msg };
+  }
   class AetherApp {
     constructor(opts) {
       this.opts = opts;
@@ -1621,15 +1861,21 @@ ${token}`;
       this.toast = new Toaster(this.root);
       this.settings = new SettingsStore(opts.defaults);
       this.store = opts.jobStore ?? gmJobStore();
+      this.activity = new ActivityLog(opts.site);
       const s = () => this.settings.get();
       this.client = new DaemonClient(opts.site, () => ({ port: s().daemonPort, token: s().daemonToken }));
       this.settings.subscribe(() => this.client.pairingChanged());
+      this.client.onPairing(() => this.dropPending((p) => p.pairing !== this.client.pairing.id, "pairing_changed", "the daemon pairing changed"));
+      this.client.onState((st) => {
+        if (st === "ready") this.flushPending();
+      });
       this.poller = new JobPoller(this.client, {
         onJobs: (jobs, meta) => {
           for (const job of jobs) {
             if (!job.canceled || !this.collections.has(job.id)) continue;
             this.cancelCollection(job.id);
           }
+          this.observeSingles(jobs);
           this.paint();
           opts.onJobs?.(jobs, meta);
         },
@@ -1639,6 +1885,7 @@ ${token}`;
         keepAlive: () => this.collections.size > 0
       });
       this.dock = new Dock(this.root, this.client, () => this.openPairing());
+      this.dock.onMiss = () => this.clickMissed("", "page");
       this.hud = new Hud(this.root, {
         pause: (e) => this.jobAct(e, "pause"),
         resume: (e) => this.jobAct(e, "resume"),
@@ -1652,9 +1899,10 @@ ${token}`;
           const task = this.retry;
           this.retry = null;
           if (this.focus) this.focus.phase = this.collections.size > 0 ? "submitting" : "stopped";
-          void this.withDaemon(task ?? (() => this.client.ping())).catch((err) => this.handleError(err, task ?? void 0));
+          void this.withDaemon(task ?? (() => this.client.ping())).then(() => this.flushPending()).catch((err) => this.handleError(err, task ?? void 0));
         },
         dismiss: () => {
+          this.dropPending(() => true, "dismissed", "the progress panel was closed");
           this.focus = null;
           this.hud.hide();
         }
@@ -1675,6 +1923,11 @@ ${token}`;
     pairing = null;
     store;
     info = getScriptInfo();
+    activity;
+    /** Single-work clicks waiting for the daemon (Wake & Retry or next ready). */
+    pending = [];
+    pendingTimer = null;
+    singles = /* @__PURE__ */ new Map();
     /**
      * Show the page's download action in the dock. Dispose is ownership-checked:
      * a slow teardown of an older route never clears a newer route's action.
@@ -1737,25 +1990,30 @@ ${token}`;
      * Gesture-bound daemon gate. MUST be called synchronously from a trusted
      * click/keydown handler (no await before it).
      */
-    withDaemon(task) {
-      const cold = this.client.state !== "ready" && this.client.paired;
+    withDaemon(task, hooks = {}) {
+      const st = this.client.state;
+      const cold = this.client.paired && (st === "sleeping" || st === "unreachable" || st === "waking" || st === "starting" || st === "ready" && this.client.idleStale());
       let dismiss = null;
       let shown = null;
+      let done = false;
       const progress = (s) => {
+        if (done) return;
         const msg = s === "starting" ? "aetherd is starting…" : "Waking aetherd…";
         if (msg === shown) return;
         dismiss?.();
         shown = msg;
         dismiss = this.toast.show(msg, "info", { timeoutMs: 0 });
       };
-      if (cold) progress(this.client.state);
+      if (cold) progress(st === "starting" ? "starting" : "waking");
       return runWithDaemon(this.client, this.root.shadow, {
         onNeedsPairing: () => this.openPairing(),
         onProgress: progress,
         onOutcome: (o) => {
+          done = true;
           dismiss?.();
           if (o === "unreachable") this.toast.show("aetherd is not installed or failed to start.", "error");
           if (o === "version_mismatch") this.toast.show("aetherd API version mismatch — update the daemon or this script.", "error");
+          hooks.onOutcome?.(o);
         }
       }, task);
     }
@@ -1793,6 +2051,7 @@ ${token}`;
         client: this.client,
         sampleWork: this.opts.sampleWork ?? (() => null),
         badges: this.opts.badges === true,
+        activity: this.activity,
         withDaemon: (task) => this.withDaemon(task),
         openPairing: () => this.openPairing()
       });
@@ -1818,7 +2077,7 @@ ${token}`;
     paint() {
       if (!this.focus) return;
       const { jobId: _id, ...rest } = this.focus;
-      this.hud.render({ ...rest, job: this.focusedJob() });
+      this.hud.render({ ...rest, job: this.focusedJob(), pending: this.pending.length });
     }
     /** True for jobs this tab created or adopted. */
     owns(jobId) {
@@ -1865,7 +2124,11 @@ ${token}`;
       void this.withDaemon(task).catch((err) => this.handleError(err, task));
     }
     /** Uniform error surface. Asleep/draining → Wake & Retry (never a timer wake). */
-    handleError(err, retry) {
+    handleError(err, retry, activityId) {
+      const details = activityId ? { details: () => {
+        const e = this.activity.get(activityId);
+        return e ? formatEntry(e) : "No activity entry.";
+      } } : {};
       if (isAbortError(err)) return;
       if (err instanceof DaemonError) {
         if (err.needsWake) {
@@ -1878,10 +2141,10 @@ ${token}`;
           return;
         }
         if (err.kind === "starting") {
-          this.toast.show("aetherd is still starting — try again in a moment.", "warn");
+          this.toast.show("aetherd is still starting — try again in a moment.", "warn", details);
           return;
         }
-        this.toast.show(`aetherd: ${err.code || err.message}`, "error");
+        this.toast.show(describeError(err).message, "error", details);
         return;
       }
       if (err instanceof CollectingJobExistsError) {
@@ -1894,30 +2157,179 @@ ${token}`;
         return;
       }
       if (err instanceof RateLimitedError) {
-        this.toast.show(`Rate limited by the site — paused until ${new Date(err.until).toLocaleTimeString()}.`, "warn");
+        this.toast.show(describeError(err).message, "warn", details);
         return;
       }
       console.error("[Aether]", err);
-      this.toast.show(err instanceof Error ? err.message : String(err), "error");
+      this.toast.show(describeError(err).message, "error", details);
+    }
+    /** A real click that could not be matched to its work: say so, log it. */
+    clickMissed(workId, where) {
+      this.activity.add({ workId: workId || "?", action: "download", outcome: "missed", code: where === "page" ? "page_changed" : "target_changed" });
+      this.toast.show(where === "page" ? "Page changed — try again." : "Click missed — thumbnail changed, try again.", "warn");
     }
     // ─── Flows ───────────────────────────────────────────────────────
     /**
      * One work → one sealed `single` job. Call synchronously from the gesture.
+     * Each click writes one activity entry, updated as it progresses. When the
+     * daemon is asleep (or goes away mid-submit) the click waits in a pending
+     * queue tied to the current pairing and runs once the daemon is ready.
      */
-    submitSingle(title, resolve, source) {
+    submitSingle(title, resolve, o = {}) {
+      const key = o.workId || title;
+      const act = this.activity.add({ workId: o.workId || "?", action: "download", outcome: "started" });
+      const until = o.cooldownUntil?.() ?? 0;
+      const wait = until - Date.now();
+      if (wait > 0) {
+        const secs = Math.ceil(wait / 1e3);
+        this.toast.show(`${o.siteLabel ?? "Site"} rate limit — this download starts in about ${secs} s.`, "warn");
+        this.activity.update(act, { code: "site_cooldown", detail: `starts after the site cooldown (${secs} s)` });
+      }
       let work = null;
-      const sub = new JobSubmitter(this.client);
+      const pairing = this.client.pairing.id;
+      const checkPairing = () => {
+        if (pairing !== this.client.pairing.id) throw new Error("Daemon pairing changed.");
+      };
+      const sub = new JobSubmitter(this.client, null, void 0, async () => checkPairing());
       const task = async () => {
+        checkPairing();
         work ??= await resolve();
+        checkPairing();
+        if (!o.workId) this.activity.update(act, { workId: work.workId });
         if (!sub.id) {
-          await sub.begin({ kind: "single", source: source ?? { workId: work.workId } });
+          await sub.begin({ kind: "single", source: o.source ?? { workId: work.workId } });
         } else await sub.ensureCreated();
         if (sub.nextSeq === 0 && sub.buffered === 0) await sub.add([work]);
         await sub.seal();
         this.root.announce(`Queued ${title}`);
+        this.activity.update(act, { outcome: "queued", jobId: sub.id, detail: "" });
+        this.singles.set(sub.id, { act, title, last: null });
         this.track(sub.id, title, "sealed");
       };
-      void this.withDaemon(task).catch((err) => this.handleError(err, task));
+      const item = { key, title, act, pairing, at: Date.now(), task };
+      void this.withDaemon(task, {
+        onOutcome: (outcome) => {
+          if (outcome === "unreachable") this.pend(item);
+          else if (outcome !== "ready") this.activity.update(act, { outcome: "failed", code: outcome === "version_mismatch" ? "version_mismatch" : "not_paired" });
+        }
+      }).catch((err) => this.singleFailed(item, err));
+    }
+    singleFailed(item, err) {
+      if (item.pairing !== this.client.pairing.id) {
+        this.discardAfterPairingChange(item);
+        return;
+      }
+      if (isAbortError(err)) {
+        this.activity.update(item.act, { outcome: "canceled", code: "aborted" });
+        return;
+      }
+      if (err instanceof DaemonError && err.needsWake) {
+        this.pend(item);
+        return;
+      }
+      const d = describeError(err);
+      this.activity.update(item.act, { outcome: "failed", code: d.code, detail: d.detail });
+      this.handleError(err, void 0, item.act);
+    }
+    discardAfterPairingChange(item) {
+      this.activity.update(item.act, { outcome: "discarded", code: "pairing_changed" });
+      this.toast.show("Download discarded: the daemon pairing changed.", "warn");
+    }
+    /** Hold a single click until the daemon is ready (deduped by work, capped). */
+    pend(item) {
+      if (item.pairing !== this.client.pairing.id) {
+        this.discardAfterPairingChange(item);
+        return;
+      }
+      const known = this.pending.find((p) => p.key === item.key);
+      if (known && known !== item) {
+        this.activity.update(item.act, { outcome: "discarded", code: "duplicate", detail: "the same work is already waiting" });
+      } else {
+        if (!known) {
+          if (this.pending.length >= PENDING_MAX) {
+            this.activity.update(item.act, { outcome: "discarded", code: "queue_full" });
+            this.toast.show(`Too many downloads waiting for aetherd (max ${PENDING_MAX}) — ${item.title} was dropped.`, "warn");
+            return;
+          }
+          this.pending.push(item);
+        }
+        this.activity.update(item.act, { outcome: "waiting", code: "daemon_asleep" });
+      }
+      this.schedulePendingExpiry();
+      if (!this.focus) this.focus = { jobId: null, title: "aetherd", phase: "asleep", discovered: 0 };
+      else this.focus.phase = "asleep";
+      this.paint();
+    }
+    /** Run every waiting click of the current pairing (daemon is ready). */
+    flushPending() {
+      if (!this.pending.length || this.client.state !== "ready") return;
+      this.dropPending((p) => p.pairing !== this.client.pairing.id, "pairing_changed", "the daemon pairing changed");
+      const now = Date.now();
+      this.dropPending((p) => now - p.at >= PENDING_TTL_MS, "expired", "they waited more than 10 minutes");
+      const run = this.pending;
+      this.pending = [];
+      this.schedulePendingExpiry();
+      if (this.focus?.phase === "asleep" && !this.retry) this.focus.phase = "stopped";
+      this.paint();
+      for (const item of run) {
+        this.activity.update(item.act, { outcome: "started", code: "" });
+        item.task().catch((err) => this.singleFailed(item, err));
+      }
+    }
+    /** Visibly drop waiting clicks that match. */
+    dropPending(match, code, why) {
+      const gone = this.pending.filter(match);
+      if (!gone.length) return;
+      this.pending = this.pending.filter((p) => !match(p));
+      for (const p of gone) this.activity.update(p.act, { outcome: "discarded", code });
+      const n = gone.length;
+      this.toast.show(`${n} waiting download${n === 1 ? "" : "s"} discarded: ${why}.`, "warn", { details: () => gone.map((p) => p.title).join("\n") });
+      this.schedulePendingExpiry();
+      this.paint();
+    }
+    schedulePendingExpiry() {
+      if (this.pendingTimer !== null) clearTimeout(this.pendingTimer);
+      this.pendingTimer = null;
+      if (!this.pending.length) return;
+      const oldest = Math.min(...this.pending.map((p) => p.at));
+      this.pendingTimer = setTimeout(() => {
+        this.pendingTimer = null;
+        const now = Date.now();
+        this.dropPending((p) => now - p.at >= PENDING_TTL_MS, "expired", "they waited more than 10 minutes");
+        this.schedulePendingExpiry();
+      }, Math.max(0, oldest + PENDING_TTL_MS - Date.now()));
+    }
+    /** Waiting single clicks (tests, HUD). */
+    get pendingCount() {
+      return this.pending.length;
+    }
+    /**
+     * Final result of this tab's single jobs, from the polled job counts (a
+     * retry or repair reopens the job; its next end updates the entry).
+     */
+    observeSingles(jobs) {
+      for (const j of jobs) {
+        const w = this.singles.get(j.id);
+        if (!w || !isTerminal(j)) continue;
+        const c = j.counts;
+        const failed = c.failed + c.unknown;
+        let outcome;
+        if (j.canceled || j.status === "canceled") outcome = "canceled";
+        else if (c.needsBrowser > 0) outcome = "needs_browser";
+        else if (failed > 0) outcome = "failed";
+        else if (c.saved === 0 && c.skipped > 0) outcome = "skipped";
+        else outcome = "saved";
+        if (outcome === w.last) continue;
+        w.last = outcome;
+        const parts = [`${c.saved} saved`, `${c.skipped} skipped`];
+        if (failed) parts.push(`${failed} failed`);
+        if (c.needsBrowser) parts.push(`${c.needsBrowser} need browser`);
+        this.activity.update(w.act, { outcome, code: outcome === "failed" ? "output_failed" : "", detail: parts.join(", ") });
+        const details = { details: () => formatEntry(this.activity.get(w.act) ?? { t: 0, site: this.opts.site, workId: "?", action: "download", outcome }) };
+        if (outcome === "skipped") this.toast.show(`${w.title}: already archived.`, "info");
+        else if (outcome === "failed") this.toast.show(`${w.title}: download failed.`, "error", details);
+        if (outcome === "saved" || outcome === "skipped" || outcome === "canceled") this.singles.delete(j.id);
+      }
     }
     /** Stream a confirmed review. Keep the iterator and submission across wakes. */
     async runCollection(spec, initial) {
@@ -2917,13 +3329,31 @@ ${p.incarnation ?? ""}`;
       const label = opts.label ?? "Download with Aether (D)";
       this.button = h("button", { type: "button", class: "thumb-btn", title: label, "aria-label": label, hidden: true }, "⬇");
       this.button.addEventListener("pointerdown", (e) => {
-        if (!isUserActivation(e, this.opts)) return;
-        if (this.target && this.workId) this.locked = { target: this.target, workId: this.workId };
+        if (!isUserActivation(e, this.opts) || e.button > 0) return;
+        this.press = this.target && this.workId ? { target: this.target, workId: this.workId, canceled: false } : null;
+        try {
+          this.button.setPointerCapture(e.pointerId);
+        } catch {
+        }
+      });
+      this.button.addEventListener("pointercancel", () => {
+        if (this.press) this.press.canceled = true;
+      });
+      this.button.addEventListener("pointerup", (e) => {
+        if (this.press && !this.inside(e)) this.press.canceled = true;
+      });
+      this.button.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") this.press = null;
       });
       this.button.addEventListener("click", (e) => {
-        const hit = this.locked ?? (this.target && this.workId ? { target: this.target, workId: this.workId } : null);
-        this.locked = null;
-        if (hit) this.activate(hit.target, hit.workId, e);
+        const press = this.press;
+        this.press = null;
+        if (press) {
+          if (press.canceled) return;
+          this.activate(press.target, press.workId, e);
+          return;
+        }
+        if (this.target && this.workId) this.activate(this.target, this.workId, e);
       });
       this.button.addEventListener("pointerenter", () => this.cancelHide());
       this.button.addEventListener("pointerleave", (e) => {
@@ -2945,7 +3375,13 @@ ${p.incarnation ?? ""}`;
     button;
     target = null;
     workId = null;
-    locked = null;
+    /**
+     * The press in progress on the button: set on pointerdown (with pointer
+     * capture, so moving over other thumbnails cannot retarget it), marked
+     * canceled on pointercancel or a release outside the button, consumed by
+     * the click that follows.
+     */
+    press = null;
     hideTimer = null;
     scrollHidden = false;
     returnFocus = null;
@@ -2960,6 +3396,7 @@ ${p.incarnation ?? ""}`;
     attach() {
       if (this.attached) return;
       this.attached = true;
+      document.addEventListener("pointerdown", this.onDocDown, true);
       document.addEventListener("pointerover", this.onOver, true);
       document.addEventListener("pointerout", this.onOut, true);
       document.addEventListener("pointermove", this.onMove, { capture: true, passive: true });
@@ -2969,6 +3406,8 @@ ${p.incarnation ?? ""}`;
     detach() {
       if (!this.attached) return;
       this.attached = false;
+      this.press = null;
+      document.removeEventListener("pointerdown", this.onDocDown, true);
       document.removeEventListener("pointerover", this.onOver, true);
       document.removeEventListener("pointerout", this.onOut, true);
       document.removeEventListener("pointermove", this.onMove, true);
@@ -3007,11 +3446,22 @@ ${p.incarnation ?? ""}`;
       if (!isUserActivation(e, this.opts)) return false;
       if (!target.isConnected || this.currentWorkId(target) !== workId) {
         this.hide();
+        this.opts.onMiss?.(workId);
         return false;
       }
       this.opts.onActivate(target, workId, e);
       return true;
     }
+    /** Is the pointer event inside the button? Unknown geometry counts as inside. */
+    inside(e) {
+      const r = this.button.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return true;
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    }
+    /** A press that started anywhere else ends any stale press of ours. */
+    onDocDown = (e) => {
+      if (!this.opts.root.owns(e.target)) this.press = null;
+    };
     onOver = (e) => {
       if (this.opts.root.owns(e.target)) {
         this.cancelHide();
@@ -3036,7 +3486,7 @@ ${p.incarnation ?? ""}`;
       if (hit) this.show(hit.el, hit.workId);
     };
     onScroll = () => {
-      if (this.button.hidden || this.locked) return;
+      if (this.button.hidden || this.press) return;
       this.hide();
       this.scrollHidden = true;
     };
@@ -3055,6 +3505,7 @@ ${p.incarnation ?? ""}`;
     };
     show(el, workId) {
       this.cancelHide();
+      if (this.press && !this.press.canceled && el !== this.press.target) return;
       const r = el.getBoundingClientRect();
       const x = Math.max(0, r.left + INSET);
       const y = Math.max(0, r.top + INSET);
@@ -3074,7 +3525,7 @@ ${p.incarnation ?? ""}`;
     }
     hide() {
       this.cancelHide();
-      if (this.locked) return;
+      if (this.press && !this.press.canceled) return;
       this.target = null;
       this.workId = null;
       this.button.hidden = true;
@@ -3372,17 +3823,29 @@ ${p.incarnation ?? ""}`;
   const SPACING_MS = 500;
   const ARTWORK_CACHE_SIZE = 200;
   class PixivApiError extends Error {
-    constructor(path, status, message) {
+    constructor(path, status, message, pixivMessage2 = "") {
       super(`${path}: ${message}`);
       this.path = path;
       this.status = status;
+      this.pixivMessage = pixivMessage2;
       this.name = "PixivApiError";
+    }
+  }
+  function pixivMessage(text) {
+    try {
+      const j = JSON.parse(text);
+      return j && typeof j.message === "string" ? j.message.slice(0, 200) : "";
+    } catch {
+      return "";
     }
   }
   function limitedJsonFetcher(limiter) {
     return async (path, signal) => {
       const res = await siteFetch(ORIGIN + path, limiter, signal, "application/json");
-      if (res.status !== 200) throw new PixivApiError(path, res.status, `HTTP ${res.status}`);
+      if (res.status !== 200) {
+        const msg = pixivMessage(res.text);
+        throw new PixivApiError(path, res.status, msg ? `HTTP ${res.status}: ${msg}` : `HTTP ${res.status}`, msg);
+      }
       try {
         return JSON.parse(res.text);
       } catch {
@@ -3401,7 +3864,7 @@ ${p.incarnation ?? ""}`;
     async body(path, signal) {
       const json = await this.fetchJson(path, signal);
       if (!json || json.error || json.body === void 0 || json.body === null) {
-        throw new PixivApiError(path, 200, json?.message || "error response");
+        throw new PixivApiError(path, 200, json?.message || "error response", typeof json?.message === "string" ? json.message.slice(0, 200) : "");
       }
       return json.body;
     }
@@ -3430,6 +3893,14 @@ ${p.incarnation ?? ""}`;
       return this.body(`/ajax/search/${mode}/${encodeURIComponent(word)}?${q}`, signal);
     }
   }
+  function singleError(r) {
+    if (r.rateLimitedUntil) return new RateLimitedError(r.rateLimitedUntil);
+    const parts = [r.reason.replace(/_/g, " ")];
+    if (r.status && r.status !== 200) parts.push(`HTTP ${r.status}`);
+    if (r.message) parts.push(`Pixiv: ${r.message}`);
+    else if (r.detail && !r.status) parts.push(r.detail);
+    return new Error(`#${r.workId}: ${parts.join(" — ")}`);
+  }
   function workType(illustType) {
     return illustType === 2 ? "ugoira" : illustType === 1 ? "manga" : "illustration";
   }
@@ -3455,6 +3926,17 @@ ${p.incarnation ?? ""}`;
   function errDetail(err) {
     return err instanceof Error ? err.message : String(err);
   }
+  function failure(id, reason, err) {
+    const f = { ok: false, workId: id, reason, detail: errDetail(err) };
+    if (err instanceof RateLimitedError) {
+      f.status = 429;
+      f.rateLimitedUntil = err.until;
+    } else if (err instanceof PixivApiError) {
+      f.status = err.status;
+      if (err.pixivMessage) f.message = err.pixivMessage;
+    }
+    return f;
+  }
   function validFrames(raw) {
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > 1e4) return null;
     const out = [];
@@ -3472,7 +3954,7 @@ ${p.incarnation ?? ""}`;
       b = await api.illust(id, signal);
     } catch (err) {
       if (signal?.aborted) throw err;
-      return { ok: false, workId: id, reason: "illust_unavailable", detail: errDetail(err) };
+      return failure(id, "illust_unavailable", err);
     }
     const meta = toPixivMeta(b);
     const title = b.title ?? b.illustTitle ?? "";
@@ -3483,7 +3965,7 @@ ${p.incarnation ?? ""}`;
         u = await api.ugoiraMeta(id, signal);
       } catch (err) {
         if (signal?.aborted) throw err;
-        return { ok: false, workId: id, reason: "ugoira_meta_unavailable", detail: errDetail(err) };
+        return failure(id, "ugoira_meta_unavailable", err);
       }
       if (!u.originalSrc) return { ok: false, workId: id, reason: "ugoira_original_missing" };
       const frames = validFrames(u.frames);
@@ -3504,7 +3986,7 @@ ${p.incarnation ?? ""}`;
         pages = await api.pages(id, signal);
       } catch (err) {
         if (signal?.aborted) throw err;
-        return { ok: false, workId: id, reason: "pages_unavailable", detail: errDetail(err) };
+        return failure(id, "pages_unavailable", err);
       }
       const urls = pages.map((p) => p.urls.original ?? null);
       if (urls.length < count || urls.some((u) => !u)) return { ok: false, workId: id, reason: "pages_incomplete", detail: `${urls.filter(Boolean).length}/${count}` };
@@ -3688,9 +4170,9 @@ ${p.incarnation ?? ""}`;
     const single = (id) => {
       app.submitSingle(`Pixiv #${id}`, async () => {
         const r = await resolveWork(id, api);
-        if (!r.ok) throw new Error(`#${id}: ${r.reason.replace(/_/g, " ")}`);
+        if (!r.ok) throw singleError(r);
         return r.work;
-      });
+      }, { workId: id, cooldownUntil: () => limiter.cooldownUntil(), siteLabel: "Pixiv" });
     };
     const thumbId = (el) => el.querySelector("img") ? artworkIdFromHref(el.getAttribute("href")) : null;
     const overlay = new BadgeOverlay({
@@ -3714,7 +4196,13 @@ ${p.incarnation ?? ""}`;
       } else overlay.detach();
       lookup.notifyAll();
     });
-    const hover = new HoverButton({ root: app.root, selector: THUMB, getWorkId: thumbId, onActivate: (_el, id) => single(id) });
+    const hover = new HoverButton({
+      root: app.root,
+      selector: THUMB,
+      getWorkId: thumbId,
+      onActivate: (_el, id) => single(id),
+      onMiss: (id) => app.clickMissed(id, "thumbnail")
+    });
     hover.attach();
     const adapter = {
       selector: THUMB,

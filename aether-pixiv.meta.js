@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        AetherDownloader for Pixiv
 // @namespace   https://github.com/WimpyWasp/aether-downloader
-// @version     1.1.0
+// @version     1.1.1
 // @description Original-quality Pixiv archiving through the local aetherd companion: artworks, users, bookmarks and searches, ugoira ZIP + frames, hover preview.
 // @match       https://www.pixiv.net/*
 // @connect     127.0.0.1
