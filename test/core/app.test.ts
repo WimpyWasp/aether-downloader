@@ -180,3 +180,23 @@ it.each(['idle', 'active', 'replaced'])('rechecks the %s job before sealing only
     expect(gmJobStore().load()?.id).toBe(state === 'active' ? 'existing' : 'another');
   }
 });
+
+it('shows "Daemon outdated" only for a known daemon older than MIN_DAEMON', () => {
+  const verify = (version: string | null) =>
+    (app.client as unknown as { setVerified(v: boolean, version: string | null, inc: string | null): void })
+      .setVerified(true, version, 'inc');
+  const link = () => app.root.shadow.querySelector<HTMLAnchorElement>('a.dock-outdated');
+  expect(link()).toBeNull();
+  verify('v1.0.0');
+  expect(link()?.href).toBe('https://github.com/WimpyWasp/aether-downloader/releases/latest');
+  expect(link()?.target).toBe('_blank');
+  expect(link()?.rel).toBe('noopener noreferrer');
+  verify('0.1.0-dev'); // non-semver: unknown, never outdated
+  expect(link()).toBeNull();
+  verify('v1.1.0');
+  expect(link()).toBeNull();
+  vi.mocked(app.client.ping).mockClear();
+  verify('1.0.9');
+  app.refreshStatus();
+  expect(app.client.ping).not.toHaveBeenCalled();
+});

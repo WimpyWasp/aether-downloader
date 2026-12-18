@@ -7,7 +7,7 @@ export const meta: ScriptDescriptor = {
   entry: 'src/sites/pixiv/main.ts',
   name: 'AetherDownloader for Pixiv',
   namespace: 'https://github.com/WimpyWasp/aether-downloader',
-  version: '1.0.0',
+  version: '0.0.0', // overridden by build-userscripts.js with package.json `version`
   description:
     'Original-quality Pixiv archiving through the local aetherd companion: artworks, users, bookmarks and searches, ugoira ZIP + frames, hover preview.',
   match: ['https://www.pixiv.net/*'],

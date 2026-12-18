@@ -65,6 +65,8 @@ describe.each(SCRIPTS)('$id', (s) => {
       expect(meta).toBe(parseHeader(text).header);
       expect(values('updateURL')).toEqual([`https://raw.githubusercontent.com/WimpyWasp/aether-downloader/userscripts/${s.id}.meta.js`]);
       expect(values('downloadURL')).toEqual([`https://raw.githubusercontent.com/WimpyWasp/aether-downloader/userscripts/${s.id}.user.js`]);
+      const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+      expect(values('version')).toEqual([pkg.version]); // package.json is the version source
     }
   });
 

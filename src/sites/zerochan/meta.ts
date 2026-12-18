@@ -7,7 +7,7 @@ export const meta: ScriptDescriptor = {
   entry: 'src/sites/zerochan/main.ts',
   name: 'AetherDownloader for Zerochan',
   namespace: 'https://github.com/WimpyWasp/aether-downloader',
-  version: '1.0.0',
+  version: '0.0.0', // overridden by build-userscripts.js with package.json `version`
   description:
     'Full-resolution Zerochan archiving through the local aetherd companion: tag/listing batches, hover preview, daemon folder templates.',
   match: ['https://www.zerochan.net/*'],

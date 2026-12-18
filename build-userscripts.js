@@ -11,13 +11,20 @@
 // Usage: node build-userscripts.js [--watch]
 import { build } from 'vite';
 import { resolve } from 'node:path';
-import { existsSync, mkdirSync, rmSync, writeFileSync, watch as watchFs } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, watch as watchFs } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { analyzeBundle, renderHeader } from './tools/userscript-tools.js';
 
 const ROOT = import.meta.dirname;
 const OUT = resolve(ROOT, 'dist-userscripts');
 const SITES = ['zerochan', 'pixiv', 'd0-probe'];
+
+// package.json `version` is the single version source for the released
+// scripts (those on the update channel, i.e. with an updateURL): it overrides
+// `version` in their meta.ts. Read per build so --watch sees edits.
+function packageVersion() {
+  return JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version;
+}
 
 async function loadDescriptor(site) {
   // Cache-bust so --watch picks up version/header edits.
@@ -69,14 +76,16 @@ async function main() {
   if (existsSync(OUT)) rmSync(OUT, { recursive: true });
   mkdirSync(OUT, { recursive: true });
   console.log('Building userscripts...');
+  const version = packageVersion();
   for (const site of SITES) {
-    const d = await loadDescriptor(site);
+    const loaded = await loadDescriptor(site);
+    const d = loaded.updateURL ? { ...loaded, version } : loaded;
     const header = renderHeader(d);
     const code = await bundle(d.entry);
     grantGate(d.id, d.grant, code);
     if (d.updateURL) writeFileSync(resolve(OUT, `${d.id}.meta.js`), header);
     writeFileSync(resolve(OUT, `${d.id}.user.js`), header + '\n' + code);
-    console.log(`  → ${d.id}.user.js (${(code.length / 1024).toFixed(1)} KB)${d.updateURL ? ` + ${d.id}.meta.js` : ''}`);
+    console.log(`  → ${d.id}.user.js v${d.version} (${(code.length / 1024).toFixed(1)} KB)${d.updateURL ? ` + ${d.id}.meta.js` : ''}`);
   }
   console.log('✓ Userscripts built (dist-userscripts/)');
 }

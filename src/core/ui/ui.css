@@ -237,6 +237,31 @@ button:disabled {
 .dock-status[data-state='sleeping'] .dock-dot {
   background: var(--aether-400);
 }
+/* Known daemon older than MIN_DAEMON: link to the latest release. */
+.dock-pill > .dock-outdated {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  padding: 8px 14px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-amber);
+  text-decoration: none;
+  border-left: 1px solid oklch(1 0 0 / 0.12);
+  border-radius: 0 999px 999px 0;
+}
+.dock-pill > .dock-outdated:hover {
+  background: var(--surface-glass-hover);
+  text-decoration: underline;
+}
+.dock-pill > .dock-outdated:focus-visible {
+  outline: 2px solid var(--aether-300);
+  outline-offset: 2px;
+}
+.dock-pill:has(> .dock-outdated) > .dock-status {
+  border-radius: 999px 0 0 999px;
+}
 /* Fixed geometry: a label change never moves or resizes the action. */
 .dock-pill > .dock-action {
   width: 248px;

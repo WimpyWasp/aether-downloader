@@ -12,6 +12,10 @@ export interface ScriptDescriptor {
   entry: string;
   name: string;
   namespace: string;
+  /**
+   * Overridden by build-userscripts.js with package.json `version` for scripts
+   * on the update channel (with `updateURL`); used as-is otherwise.
+   */
   version: string;
   description: string;
   match: string[];

@@ -1,0 +1,128 @@
+# Release: one tag vX.Y.Z for the userscripts and the daemon.
+#
+# Builds and tests, publishes the GitHub Release (both .user.js, aetherd.exe,
+# aetherdw.exe, SHA256SUMS), then updates the `userscripts` branch that the
+# scripts' @updateURL/@downloadURL point to. Safe to re-run for the same tag:
+# an existing release is reused only when every asset matches by SHA-256.
+#
+# Windows-only tests (lock, Windows fsx paths) do not run here: run
+# `make daemon-test-win` locally before tagging.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      CHANNEL_REF: refs/remotes/origin/userscripts
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1. Toolchains.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: daemon/go.sum
+
+      # 2. Tag == "v" + package.json version (strict ^v\d+\.\d+\.\d+$).
+      - name: Check tag matches package.json
+        run: node tools/release-guard.mjs tag "$TAG"
+
+      # 3a. Version-order guard (semver), before any build work.
+      - name: Fetch userscripts branch
+        run: |
+          set +e
+          git ls-remote --exit-code --heads origin userscripts >/dev/null
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/userscripts:$CHANNEL_REF"
+          elif [ "$rc" -eq 2 ]; then
+            echo "userscripts branch does not exist yet (first release)"
+          else
+            echo "::error::git ls-remote failed ($rc)"; exit 1
+          fi
+      - name: Check version order
+        run: node tools/release-guard.mjs order "$TAG" "$CHANNEL_REF"
+
+      # 4. Build and test.
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build:userscripts
+      - run: npm test
+        env:
+          AETHER_SKIP_BUILD: '1'
+      - run: make daemon-test
+      - run: make daemon-build DAEMON_VERSION="$TAG"
+      # 3b + 5. Script @version == package.json version; same version may be
+      # re-published only with identical content.
+      - name: Check built userscripts
+        id: channel
+        run: echo "result=$(node tools/release-guard.mjs publish "$TAG" "$CHANNEL_REF" dist-userscripts)" >> "$GITHUB_OUTPUT"
+
+      - name: Stage release assets
+        run: |
+          mkdir -p release-assets
+          cp dist-userscripts/aether-pixiv.user.js dist-userscripts/aether-zerochan.user.js release-assets/
+          cp dist-daemon/aetherd.exe dist-daemon/aetherdw.exe release-assets/
+          (cd release-assets && sha256sum aether-pixiv.user.js aether-zerochan.user.js aetherd.exe aetherdw.exe > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      # 5. Create the release, or reuse it only if all assets match.
+      - name: Publish GitHub Release
+        run: |
+          assets="aether-pixiv.user.js aether-zerochan.user.js aetherd.exe aetherdw.exe SHA256SUMS"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists: verifying assets"
+            existing="$RUNNER_TEMP/existing-assets"
+            rm -rf "$existing" && mkdir -p "$existing"
+            for a in $assets; do
+              gh release download "$TAG" --pattern "$a" --dir "$existing" \
+                || { echo "::error::release $TAG is missing $a"; exit 1; }
+            done
+            node tools/release-guard.mjs compare release-assets "$existing" $assets
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+              $(for a in $assets; do printf 'release-assets/%s ' "$a"; done)
+          fi
+
+      # 6. Update the userscripts branch: all four files in one commit.
+      - name: Update userscripts branch
+        if: steps.channel.outputs.result == 'update'
+        run: |
+          wt="$RUNNER_TEMP/userscripts"
+          if git rev-parse --verify --quiet "$CHANNEL_REF^{commit}" >/dev/null; then
+            git worktree add --detach "$wt" "$CHANNEL_REF"
+          else
+            git worktree add --detach "$wt" HEAD
+            git -C "$wt" checkout --orphan userscripts-new
+            git -C "$wt" rm -rfq .
+          fi
+          for f in aether-pixiv.meta.js aether-pixiv.user.js aether-zerochan.meta.js aether-zerochan.user.js; do
+            cp "dist-userscripts/$f" "$wt/$f"
+          done
+          git -C "$wt" add aether-pixiv.meta.js aether-pixiv.user.js aether-zerochan.meta.js aether-zerochan.user.js
+          git -C "$wt" \
+            -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "userscripts $TAG"
+          git -C "$wt" push origin HEAD:refs/heads/userscripts
+      - name: Userscripts branch already current
+        if: steps.channel.outputs.result == 'unchanged'
+        run: echo "userscripts branch already holds $TAG with identical content"

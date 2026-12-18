@@ -44,6 +44,41 @@ AetherDownloader splits browser-authenticated scraping from filesystem and downl
 
 Follow these four steps in order: **1. Daemon -> 2. Build & Install Userscripts -> 3. Create Tokens & Pair -> 4. Verify End-to-End**.
 
+To install a release without building, use [Install & update from a release](#install--update-from-a-release-recommended) in place of Steps 1–2, then continue at Step 3.
+
+### Install & update from a release (recommended)
+
+Each release tag `vX.Y.Z` ships the userscripts and the daemon with the same version.
+
+**Daemon:** download `aetherd.exe`, `aetherdw.exe` and `SHA256SUMS` from the [latest GitHub Release](https://github.com/WimpyWasp/aether-downloader/releases/latest). In PowerShell, from the download folder:
+
+```powershell
+# Each hash must equal the matching line in SHA256SUMS.
+Get-FileHash -Algorithm SHA256 .\aetherd.exe, .\aetherdw.exe | Format-Table Hash, Path
+Get-Content .\SHA256SUMS
+
+$dest = "$env:LOCALAPPDATA\Aether"
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+if (Test-Path "$dest\aetherd.exe") { & "$dest\aetherd.exe" stop }
+Copy-Item .\aetherd.exe, .\aetherdw.exe $dest -Force
+
+$cli = "$dest\aetherd.exe"
+& $cli version
+& $cli install --archive "$env:USERPROFILE\ArtArchive"   # first install only; omit --archive on updates
+& $cli probe
+```
+
+To update the daemon, download the new release and repeat these commands. The dock shows **Daemon outdated** (a link to the latest release) when the installed daemon is older than the scripts need.
+
+**Userscripts:** enable userscripts in your browser (see Step 2), then open each link. Tampermonkey shows its install page: click **Install**.
+
+- Pixiv: <https://raw.githubusercontent.com/WimpyWasp/aether-downloader/userscripts/aether-pixiv.user.js>
+- Zerochan: <https://raw.githubusercontent.com/WimpyWasp/aether-downloader/userscripts/aether-zerochan.user.js>
+
+Tampermonkey updates these scripts automatically from the same branch (to check now: Tampermonkey toolbar menu -> **Check for userscript updates**). Your pairing token and settings stay in Tampermonkey storage across updates.
+
+> **Copies pasted from a 1.0.0 build:** these already carry `@updateURL` / `@downloadURL` and update by themselves. Reinstall from the links above only if your copy has no `@updateURL` / `@downloadURL` lines, or if updates are disabled for it (script **Settings** -> **Updates** -> **Check for updates** unchecked). Install over the existing script (same name and namespace), so the token and settings stay.
+
 ### Prerequisites
 - **Windows 10/11** with a **local fixed NTFS or exFAT drive** for the archive folder
 - **Go `1.27+`** (or Go `1.21+`, which automatically downloads the Go `1.27` toolchain declared in `daemon/go.mod`)
@@ -125,7 +160,7 @@ Install the local scripts (works on both Chrome and Firefox without extra file-U
 3. Repeat for `dist-userscripts/aether-zerochan.user.js`.
 4. Do **not** double-click `.user.js` in Windows Explorer (Windows Script Host will throw a syntax error). Optional alternative: Tampermonkey Dashboard -> **Utilities -> Import from file** (or enable **Allow access to file URLs** on Chrome to drag-and-drop).
 
-> **Note:** `@updateURL` / `@downloadURL` currently point to the future `userscripts` branch (not published yet), and `npm run dev:userscripts` only rebuilds files on disk — re-paste or re-import after rebuilding.
+> **Note:** `@updateURL` / `@downloadURL` point to the `userscripts` branch, which the release workflow updates on each tag. Tampermonkey can replace a local build with the next release. `npm run dev:userscripts` only rebuilds files on disk — re-paste or re-import after rebuilding.
 
 ### Step 3 — Create Tokens & Pair in Browser
 
