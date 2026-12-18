@@ -26,6 +26,49 @@ type DownloadOutput struct {
 
 	// Cooldown is set when the CDN asked us to back off (429).
 	Cooldown time.Duration
+	// cdnStatus is the CDN's HTTP status of the last failed pull (0 = none).
+	cdnStatus int
+}
+
+// mark moves the output to state and logs the transition: failed,
+// needs_browser and unknown as WARN (error log), a scheduled retry or a
+// cancel as INFO (verbose log only).
+func (j *DownloadOutput) mark(ctx context.Context, state, reason string, next int64, delta int) error {
+	o := j.Output
+	err := j.Deps.Store.MarkState(ctx, o.ID, state, reason, next, delta)
+	log := j.Deps.Logger
+	if log == nil {
+		return err
+	}
+	attrs := []any{"job", o.JobID, "site", o.Site, "workId", o.WorkID, "page", o.Page, "role", o.Role, "state", state, "attempts", o.Attempts + delta}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	if j.cdnStatus != 0 {
+		attrs = append(attrs, "cdnStatus", j.cdnStatus)
+	}
+	switch state {
+	case models.StateFailed, models.StateNeedsBrowser, models.StateUnknown:
+		log.Warn("output "+state, attrs...)
+	case models.StateRetryWait:
+		log.Info("output retry scheduled", append(attrs, "in", time.Until(time.UnixMilli(next)).Round(time.Millisecond).String())...)
+	default:
+		log.Info("output "+state, attrs...)
+	}
+	return err
+}
+
+// saved commits the output and its placement and logs the success (INFO:
+// verbose log only).
+func (j *DownloadOutput) saved(ctx context.Context, d fsx.Digest) error {
+	o := j.Output
+	if err := j.Deps.Store.MarkSaved(ctx, o, d.Length, d.SHA256); err != nil {
+		return err
+	}
+	if j.Deps.Logger != nil {
+		j.Deps.Logger.Info("output saved", "job", o.JobID, "site", o.Site, "workId", o.WorkID, "page", o.Page, "role", o.Role, "bytes", d.Length)
+	}
+	return nil
 }
 
 // Handle runs the job. State transitions are always written (with a
@@ -36,12 +79,12 @@ func (j *DownloadOutput) Handle(ctx context.Context) error {
 	st := j.Deps.Store
 	root := j.Deps.Root
 	if root == nil {
-		return st.MarkState(db, o.ID, models.StateFailed, "archive_unavailable", 0, 0)
+		return j.mark(db, models.StateFailed, "archive_unavailable", 0, 0)
 	}
 	w, err := st.WorkFacts(db, o.JobID, o.WorkID)
 	if err != nil {
 		_ = fsx.RemoveTemp(root, o.TempPath)
-		return st.MarkState(db, o.ID, models.StateFailed, "work facts missing: "+err.Error(), 0, 0)
+		return j.mark(db, models.StateFailed, "work facts missing: "+err.Error(), 0, 0)
 	}
 	if o.Role != models.RoleMedia {
 		return j.sidecar(db, w)
@@ -64,14 +107,14 @@ func (j *DownloadOutput) Handle(ctx context.Context) error {
 		cur, herr := fsx.HashFile(root, o.RelPath)
 		_ = fsx.RemoveTemp(root, o.TempPath)
 		if herr != nil || cur != d {
-			return st.MarkState(db, o.ID, models.StateFailed, "exists_conflict: destination exists with different content", 0, 0)
+			return j.mark(db, models.StateFailed, "exists_conflict: destination exists with different content", 0, 0)
 		}
 		// identical bytes already there: adopt
 	default:
 		_ = fsx.RemoveTemp(root, o.TempPath)
-		return st.MarkState(db, o.ID, models.StateFailed, "publish: "+err.Error(), 0, 0)
+		return j.mark(db, models.StateFailed, "publish: "+err.Error(), 0, 0)
 	}
-	return st.MarkSaved(db, o, d.Length, d.SHA256)
+	return j.saved(db, d)
 }
 
 // copyExisting implements dupMode=copy: when the same logical output is
@@ -120,13 +163,16 @@ func (j *DownloadOutput) fail(ctx context.Context, err error) error {
 	o := j.Output
 	st := j.Deps.Store
 	var he *fetch.HTTPError
+	if errors.As(err, &he) {
+		j.cdnStatus = he.Status
+	}
 	switch {
 	case errors.Is(err, errUserCanceled):
-		return st.MarkState(ctx, o.ID, models.StateCanceled, "", 0, 0)
+		return j.mark(ctx, models.StateCanceled, "", 0, 0)
 	case errors.Is(err, errShutdown):
 		return st.Requeue(ctx, o.ID)
 	case errors.As(err, &he) && he.Status == 404 && o.Inferred:
-		return st.MarkState(ctx, o.ID, models.StateNeedsBrowser, "404 on inferred URL; browser must resolve the original", 0, 0)
+		return j.mark(ctx, models.StateNeedsBrowser, "404 on inferred URL; browser must resolve the original", 0, 0)
 	case errors.As(err, &he) && he.Status == 429:
 		delay := he.RetryAfter
 		if delay <= 0 {
@@ -137,11 +183,11 @@ func (j *DownloadOutput) fail(ctx context.Context, err error) error {
 	case errors.As(err, &he) && (he.Status >= 500 || he.Status == 408):
 		return j.retry(ctx, j.backoff(), err)
 	case errors.As(err, &he):
-		return st.MarkState(ctx, o.ID, models.StateFailed, err.Error(), 0, 0)
+		return j.mark(ctx, models.StateFailed, err.Error(), 0, 0)
 	case errors.Is(err, fetch.ErrLengthMismatch), errors.Is(err, fetch.ErrStalled), isNetErr(err):
 		return j.retry(ctx, j.backoff(), err)
 	}
-	return st.MarkState(ctx, o.ID, models.StateFailed, err.Error(), 0, 0)
+	return j.mark(ctx, models.StateFailed, err.Error(), 0, 0)
 }
 
 func isNetErr(err error) bool {
@@ -160,10 +206,10 @@ func (j *DownloadOutput) backoff() time.Duration {
 func (j *DownloadOutput) retry(ctx context.Context, delay time.Duration, cause error) error {
 	o := j.Output
 	if o.Attempts >= j.Opts.MaxRetries {
-		return j.Deps.Store.MarkState(ctx, o.ID, models.StateFailed, fmt.Sprintf("gave up after %d retries: %v", o.Attempts, cause), 0, 0)
+		return j.mark(ctx, models.StateFailed, fmt.Sprintf("gave up after %d retries: %v", o.Attempts, cause), 0, 0)
 	}
 	next := time.Now().Add(delay).UnixMilli()
-	return j.Deps.Store.MarkState(ctx, o.ID, models.StateRetryWait, cause.Error(), next, 1)
+	return j.mark(ctx, models.StateRetryWait, cause.Error(), next, 1)
 }
 
 // sidecar renders and publishes a daemon-owned metadata file. An existing
@@ -176,11 +222,11 @@ func (j *DownloadOutput) sidecar(ctx context.Context, w *models.WorkFacts) error
 	data, err := sidecar.Render(o.Role, w)
 	if err != nil {
 		_ = fsx.RemoveTemp(root, o.TempPath)
-		return st.MarkState(ctx, o.ID, models.StateFailed, err.Error(), 0, 0)
+		return j.mark(ctx, models.StateFailed, err.Error(), 0, 0)
 	}
 	d, err := fsx.WriteTemp(root, o.TempPath, data)
 	if err != nil {
-		return st.MarkState(ctx, o.ID, models.StateFailed, err.Error(), 0, 0)
+		return j.mark(ctx, models.StateFailed, err.Error(), 0, 0)
 	}
 	if err := st.MarkPrepared(ctx, o.ID, d.Length, d.SHA256); err != nil {
 		return err
@@ -195,7 +241,7 @@ func (j *DownloadOutput) sidecar(ctx context.Context, w *models.WorkFacts) error
 		if errors.Is(err, fsx.ErrExternalEdit) {
 			code = "sidecar_modified_externally"
 		}
-		return st.MarkState(ctx, o.ID, models.StateFailed, code, 0, 0)
+		return j.mark(ctx, models.StateFailed, code, 0, 0)
 	}
-	return st.MarkSaved(ctx, o, d.Length, d.SHA256)
+	return j.saved(ctx, d)
 }

@@ -9,7 +9,7 @@ import { HoverButton } from '../../core/ui/hover.ts';
 import { PreviewEngine, type PreviewAdapter } from '../../core/ui/preview.ts';
 import { waitFor } from '../../core/util.ts';
 import { createLimiter, limitedJsonFetcher, PixivApi } from './api.ts';
-import { artworkIdFromHref, collectBatch, resolveWork, thumbToRegular, type FailReason } from './collect.ts';
+import { artworkIdFromHref, collectBatch, resolveWork, singleError, thumbToRegular, type FailReason } from './collect.ts';
 import { classify, routeLabel, type PixivRoute } from './routes.ts';
 import { DEFAULTS, SAMPLE_WORK, SITE } from './settings.ts';
 
@@ -35,12 +35,13 @@ function main(): void {
   const lookup = new WorkLookup({ client: app.client, enabled: badgesOn });
   app.start();
 
+  // A single click has no route signal: navigating away must not cancel it.
   const single = (id: string): void => {
     app.submitSingle(`Pixiv #${id}`, async () => {
       const r = await resolveWork(id, api);
-      if (!r.ok) throw new Error(`#${id}: ${r.reason.replace(/_/g, ' ')}`);
+      if (!r.ok) throw singleError(r);
       return r.work;
-    });
+    }, { workId: id, cooldownUntil: () => limiter.cooldownUntil(), siteLabel: 'Pixiv' });
   };
 
   const thumbId = (el: Element): string | null => (el.querySelector('img') ? artworkIdFromHref(el.getAttribute('href')) : null);
@@ -69,7 +70,13 @@ function main(): void {
     lookup.notifyAll(); // repaint the artwork action label
   });
 
-  const hover = new HoverButton({ root: app.root, selector: THUMB, getWorkId: thumbId, onActivate: (_el, id) => single(id) });
+  const hover = new HoverButton({
+    root: app.root,
+    selector: THUMB,
+    getWorkId: thumbId,
+    onActivate: (_el, id) => single(id),
+    onMiss: (id) => app.clickMissed(id, 'thumbnail'),
+  });
   hover.attach();
 
   const adapter: PreviewAdapter = {

@@ -313,7 +313,7 @@ button:disabled {
 }
 .hud-counters {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 4px;
   text-align: center;
   margin: 6px 0;
@@ -395,6 +395,45 @@ button:disabled {
 }
 .toast.leaving {
   animation: toast-out 0.3s ease-in forwards;
+}
+.toast {
+  flex-wrap: wrap;
+}
+.toast-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toast button.toast-close {
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--aether-200);
+}
+.toast button.toast-details-btn {
+  font-size: 12px;
+  padding: 2px 8px;
+}
+.toast-details {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  max-height: 160px;
+  overflow: auto;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ─── Activity log (settings) ─────────────────────────────── */
+
+.activity-log {
+  max-height: 220px;
+  overflow: auto;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ─── Modal ───────────────────────────────────────────────── */

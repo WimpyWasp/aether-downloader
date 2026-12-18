@@ -198,7 +198,7 @@ aetherd run                                  Run in the foreground
 aetherd wake                                 Windowless aether://wake entry point (invoked by aetherdw.exe)
 aetherd status                               Show running daemon status
 aetherd stop                                 Drain and stop the daemon
-aetherd install [--archive DIR] [--port N] [--idle 15m]
+aetherd install [--archive DIR] [--port N] [--idle 15m] [--verbose-log on|off]
 aetherd uninstall                            Remove the aether:// registration
 aetherd token create --site S [--label L]    Create a site token (printed once)
 aetherd token list                           List active and revoked tokens
@@ -219,6 +219,7 @@ idleTimeout = "15m"
 dupMode = "copy"
 maxPathLen = 200
 # ffmpeg = "C:\\ffmpeg\\bin\\ffmpeg.exe"
+# verboseLog = true
 ```
 
 | Field | Default | Notes |
@@ -229,6 +230,7 @@ maxPathLen = 200
 | `dupMode` | `"copy"` | `"copy"` or `"hardlink"` accepted in config; duplicate multi-folder placement currently copies files (`dupModeEffective: "copy"` in `status`), and `/v1/capabilities` reports hardlink support on NTFS only |
 | `maxPathLen` | `200` | Relative path cap in UTF-16 code units (`40`–`1000`) |
 | `ffmpeg` | *(optional)* | Path to `ffmpeg` executable |
+| `verboseLog` | `false` | Also write `logs/verbose-*.log` (see [Logs](#logs)). Set with `install --verbose-log on` |
 
 **Configuration reload behavior:** `config.toml` is loaded only on daemon startup. After editing `config.toml` or re-running `install --archive/--port/--idle`, run `stop` so the next wake applies changes (if `port` changes, also update **Daemon port** in each userscript's **Settings**). Site tokens (`token create` / `token revoke`) hot-reload live.
 
@@ -250,7 +252,32 @@ Templates are edited in the userscript Settings modal and validated/rendered by 
 | `"not writable"` / `archive_unavailable` | `archiveRoot` is unset, the daemon wasn't stopped after `install --archive`, or the drive is not a local fixed NTFS or exFAT volume. Run `stop`, verify `install --archive` points to a local fixed NTFS or exFAT folder, and wake again. |
 | Userscript not running / missing in Tampermonkey menu | Chrome **Allow User Scripts** (or Developer Mode) is not enabled under `chrome://extensions`, or the Pixiv/Zerochan tab wasn't reloaded after enabling it. |
 
-For foreground diagnostics and logs, run `& $cli run` in a terminal and inspect `%LOCALAPPDATA%\Aether\logs\aetherd.log` and `crash.log`.
+| A click on an artwork "does nothing" | Open the userscript **Settings → Activity log**: every download click has one line with its result (`saved`, `skipped` = already archived, `failed` + reason, `waiting` for the daemon, `missed` = the thumbnail changed under the pointer). Then check `logs\errors-*.log` for the daemon side. |
+
+For foreground diagnostics, run `& $cli run` in a terminal (it prints every log line), and see [Logs](#logs).
+
+### Logs
+
+The daemon writes its log files to `%LOCALAPPDATA%\Aether\logs\` (or `<data directory>/logs`):
+
+| File | When | Content | Kept |
+| --- | --- | --- | --- |
+| `errors-*.log` | Always | Failures and refusals only: failed / `needs_browser` downloads (with the CDN HTTP status), requests that the daemon refused from a paired script (status, code, work id, detail), startup failures. Refusals of requests without a valid token (any web page can send those) are counted and written at most once per minute, with no request data. | 30 days (20 MB safety cap) |
+| `verbose-*.log` | `verboseLog = true` | Everything in the error log, plus saved files, scheduled retries, start/stop lines and one summary line per finished job. | 30 days or 10 MB in total, whichever comes first |
+| `crash.log` | `aetherdw.exe` crash | Go runtime crash output | Not rotated |
+
+- Files are JSON lines. URLs lose their user name, query and fragment, and the Windows user folder name is replaced by `<user>`. Tokens are never logged.
+- A new file starts at each daemon start and each UTC day (verbose: also every 2 MB). Old files are deleted while the daemon runs.
+- Only the running daemon opens the log files. A wake that finds the daemon already running does not touch them.
+- A startup failure before the daemon could take its single-instance lock (for example a second wake while the first one is still shutting down) is not written to a file. Run `aetherd run` to see it.
+- Files from versions before 1.1.1 (`aetherd.log`, `.1`–`.3`) are deleted after 30 days.
+
+### Userscript activity log
+
+Each userscript keeps its last 200 download clicks in Tampermonkey storage (**Settings → Activity log**, with **Copy** and **Clear**). The log holds the work id, the job id, the result and a short reason. It holds no token, titles, tags or page addresses.
+
+- A click when the daemon has gone idle wakes it in the same click. The script knows when the daemon will idle-exit from the `X-Aether-Idle-Remaining` response header (an older daemon: 15 minutes after the last activity).
+- If the daemon cannot be reached, download clicks wait (up to 20, each for at most 10 minutes) and run when it is ready again: click **Wake & Retry** in the panel, or wake it from another tab. Waiting clicks are dropped, with a notice, when you re-pair or close the panel.
 
 ## Development & Testing (Linux / WSL)
 

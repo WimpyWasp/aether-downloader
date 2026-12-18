@@ -56,6 +56,8 @@ export class PixivApiError extends Error {
     readonly path: string,
     readonly status: number,
     message: string,
+    /** Pixiv's own error text from the JSON body ('' when none). */
+    readonly pixivMessage = '',
   ) {
     super(`${path}: ${message}`);
     this.name = 'PixivApiError';
@@ -64,10 +66,23 @@ export class PixivApiError extends Error {
 
 export type JsonFetcher = (path: string, signal?: AbortSignal) => Promise<unknown>;
 
+/** Pixiv's own short error text from a JSON body ({error, message}), if any. */
+function pixivMessage(text: string): string {
+  try {
+    const j = JSON.parse(text) as { message?: unknown } | null;
+    return j && typeof j.message === 'string' ? j.message.slice(0, 200) : '';
+  } catch {
+    return '';
+  }
+}
+
 export function limitedJsonFetcher(limiter: RateLimiter): JsonFetcher {
   return async (path, signal) => {
     const res = await siteFetch(ORIGIN + path, limiter, signal, 'application/json');
-    if (res.status !== 200) throw new PixivApiError(path, res.status, `HTTP ${res.status}`);
+    if (res.status !== 200) {
+      const msg = pixivMessage(res.text);
+      throw new PixivApiError(path, res.status, msg ? `HTTP ${res.status}: ${msg}` : `HTTP ${res.status}`, msg);
+    }
     try {
       return JSON.parse(res.text) as unknown;
     } catch {
@@ -88,7 +103,7 @@ export class PixivApi {
   private async body<T>(path: string, signal?: AbortSignal): Promise<T> {
     const json = (await this.fetchJson(path, signal)) as { error?: boolean; message?: string; body?: T } | null;
     if (!json || json.error || json.body === undefined || json.body === null) {
-      throw new PixivApiError(path, 200, json?.message || 'error response');
+      throw new PixivApiError(path, 200, json?.message || 'error response', typeof json?.message === 'string' ? json.message.slice(0, 200) : '');
     }
     return json.body;
   }

@@ -170,3 +170,27 @@ func TestPlanWorkSharesOneFolder(t *testing.T) {
 		}
 	}
 }
+
+// Refusal details never echo the raw URL: a parse failure says only
+// "invalid url" (url.Error would embed it), and other refusals keep
+// scheme://host/path plus which parts were dropped.
+func TestURLRefusalDetailIsSanitized(t *testing.T) {
+	p, _ := Default().Get("pixiv")
+	_, err := p.ValidateURL("https://i.pximg.net/a b%zz?tok=SECRET", "1", 0)
+	if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "invalid url") {
+		t.Fatalf("parse failure detail: %v", err)
+	}
+	_, err = p.ValidateURL("https://me:pw@evil.example/x.png?tok=SECRET#frag", "1", 0)
+	if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), "pw") ||
+		!strings.Contains(err.Error(), "https://evil.example/x.png (has userinfo, query, fragment)") {
+		t.Fatalf("host refusal detail: %v", err)
+	}
+	_, err = p.ValidateURL("https://i.pximg.net/img-original/img/2024/01/02/03/04/05/200_p1.png", "201", 0)
+	if err == nil || !strings.Contains(err.Error(), "want 201, got 200") {
+		t.Fatalf("work id mismatch detail: %v", err)
+	}
+	_, err = p.ValidateURL("https://i.pximg.net/img-original/img/2024/01/02/03/04/05/200_p1.png", "200", 0)
+	if err == nil || !strings.Contains(err.Error(), "page mismatch") || !strings.Contains(err.Error(), "want 0, got 1") {
+		t.Fatalf("page mismatch detail: %v", err)
+	}
+}

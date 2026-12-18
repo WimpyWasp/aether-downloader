@@ -67,6 +67,8 @@ func Recover(ctx context.Context, deps *app.Deps) (Report, error) {
 			if err := st.MarkState(ctx, o.ID, models.StateUnknown, "final exists with different content after crash", 0, 0); err != nil {
 				return rep, err
 			}
+			deps.Logger.Warn("output unknown", "job", o.JobID, "site", o.Site, "workId", o.WorkID, "page", o.Page, "role", o.Role,
+				"reason", "final exists with different content after crash")
 			rep.Unknown++
 		}
 	}

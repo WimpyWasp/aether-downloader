@@ -114,6 +114,18 @@ function hashKey(s: string): string {
 export const PING_TIMEOUT_MS = 1500;
 export const API_TIMEOUT_MS = 10_000;
 
+/** Daemon response header: ms until it may idle-exit, or "off". */
+export const IDLE_HEADER = 'x-aether-idle-remaining';
+/** Older daemons (no header): the default idle timeout after active use. */
+export const LEGACY_IDLE_MS = 15 * 60_000;
+/** A "ready" this close to the idle deadline is treated as asleep. */
+export const IDLE_MARGIN_MS = 60_000;
+
+/** GET /v1/jobs and the lookup never reset the daemon's idle timer. */
+function isPassivePath(method: string, path: string): boolean {
+  return method === 'GET' && (path === '/v1/jobs' || path.startsWith('/v1/jobs?'));
+}
+
 export class DaemonClient {
   private stateValue: DaemonState;
   private readonly listeners = new Set<(s: DaemonState) => void>();
@@ -136,11 +148,21 @@ export class DaemonClient {
   private activeProbes = 0;
   /** Bumped on pairing change; active probes are counted per pairing. */
   private probeEpoch = 0;
+  /**
+   * Epoch ms after which the daemon may have idle-exited (Infinity: idle
+   * shutdown is off; null: unknown). From the daemon's idle header, or for
+   * an older daemon without it, LEGACY_IDLE_MS after the last idle-resetting
+   * success (or a job poll that saw active jobs, which keep it awake).
+   */
+  private idleDeadlineValue: number | null = null;
+  /** The current daemon sends the idle header. */
+  private idleHeaderSeen = false;
 
   constructor(
     readonly site: string,
     private readonly config: () => DaemonConfig,
     private readonly transport: Transport = gmRequest,
+    private readonly now: () => number = () => Date.now(),
   ) {
     // A paired script assumes "asleep" until the page-load ping proves
     // otherwise, so a click before the ping answers still wakes in-gesture.
@@ -205,11 +227,47 @@ export class DaemonClient {
     return () => this.listeners.delete(cb);
   }
 
+  get idleDeadline(): number | null {
+    return this.idleDeadlineValue;
+  }
+
+  /**
+   * Record the daemon's remaining idle time (ms, or 'off'). Exposed for the
+   * response paths below and for tests.
+   */
+  noteIdleRemaining(v: number | 'off'): void {
+    this.idleHeaderSeen = true;
+    this.idleDeadlineValue = v === 'off' ? Infinity : this.now() + Math.max(0, v);
+  }
+
+  /** Read the idle header; older daemons fall back to activity timing. */
+  private noteIdle(res: GmResponse, active: boolean): void {
+    const h = res.headers[IDLE_HEADER];
+    if (h === 'off') return this.noteIdleRemaining('off');
+    if (h !== undefined && /^\d+$/.test(h)) return this.noteIdleRemaining(Number(h));
+    if (this.idleHeaderSeen) return;
+    if (active && res.status >= 200 && res.status < 300) this.idleDeadlineValue = this.now() + LEGACY_IDLE_MS;
+  }
+
+  /**
+   * The state says ready, but the daemon may have idle-exited since: a click
+   * should wake it in the gesture first (a false positive costs one launch
+   * of the wake handler, which exits at once when the daemon is up).
+   */
+  idleStale(): boolean {
+    if (this.stateValue !== 'ready') return false;
+    const d = this.idleDeadlineValue;
+    if (d === null) return true;
+    return this.now() >= d - IDLE_MARGIN_MS;
+  }
+
   /** Call after the token changes (no-op when token and port are unchanged). */
   pairingChanged(): void {
     const key = this.pairingKey();
     if (key === this.lastPairing) return;
     this.lastPairing = key;
+    this.idleDeadlineValue = null;
+    this.idleHeaderSeen = false;
     this.verified = false;
     this.version = null;
     this.incarnation = null;
@@ -273,6 +331,10 @@ export class DaemonClient {
     done();
     if (pairing !== this.pairingKey()) return this.stateValue;
     const { state: next, identity } = this.classifyPing(res);
+    if (identity) {
+      if (identity.incarnation !== this.incarnation) this.idleHeaderSeen = false; // another daemon process
+      this.noteIdle(res, !opts.passive);
+    }
     if (superseded()) return this.stateValue;
     if (yieldToActive()) return next;
     if (opts.passive && this.stateValue === 'waking' && next === 'sleeping') return next;
@@ -355,6 +417,7 @@ export class DaemonClient {
       throw new DaemonError('asleep', 'daemon asleep');
     }
     if (pairing !== this.pairingKey()) throw new DaemonError('auth', 'pairing changed');
+    if (res.status !== 401) this.noteIdle(res, !isPassivePath(method, path));
     if (res.status === 401) {
       this.setVerified(false);
       this.setState('auth_error');
@@ -413,6 +476,7 @@ export class DaemonClient {
       await this.ping({ passive: true });
       return { ok: false, kind: 'auth' };
     }
+    this.noteIdle(res, false);
     if (res.status === 404) return { ok: false, kind: 'unsupported' };
     if (res.status === 422) return { ok: false, kind: 'invalid' };
     if (res.status >= 500) {
@@ -451,8 +515,13 @@ export class DaemonClient {
     return this.call('POST', `/v1/jobs/${encodeURIComponent(id)}/actions`, req);
   }
 
-  listJobs(since: number): Promise<JobsListResponse> {
-    return this.call('GET', `/v1/jobs?since=${since}`, undefined, 5000);
+  async listJobs(since: number): Promise<JobsListResponse> {
+    const r = await this.call<JobsListResponse>('GET', `/v1/jobs?since=${since}`, undefined, 5000);
+    // An older daemon (no idle header) stays awake while jobs are active.
+    if (!this.idleHeaderSeen && r?.jobs?.some((j) => !j.canceled && (j.status === 'collecting' || j.status === 'running'))) {
+      this.idleDeadlineValue = this.now() + LEGACY_IDLE_MS;
+    }
+    return r;
   }
 
   getJob(id: string, summary = false): Promise<JobShowResponse> {

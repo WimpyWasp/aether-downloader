@@ -69,10 +69,11 @@ func (p *Policy) ValidWorkID(id string) bool { return p.workID.MatchString(id) }
 func (p *Policy) ValidateURL(raw, workID string, page int) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrURLNotAllowed, err)
+		// Never wrap *url.Error: it embeds the raw URL (query included).
+		return "", fmt.Errorf("%w: invalid url", ErrURLNotAllowed)
 	}
 	if u.Scheme != "https" || u.Host != p.CDNHost || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return "", fmt.Errorf("%w: %s", ErrURLNotAllowed, raw)
+		return "", fmt.Errorf("%w: %s", ErrURLNotAllowed, DescribeURL(u))
 	}
 	path := u.EscapedPath()
 	for _, r := range p.pathRules {
@@ -81,14 +82,14 @@ func (p *Policy) ValidateURL(raw, workID string, page int) (string, error) {
 			continue
 		}
 		if m[r.idGroup] != workID {
-			return "", fmt.Errorf("%w: work id mismatch", ErrURLNotAllowed)
+			return "", fmt.Errorf("%w: work id mismatch: path %s: want %s, got %s", ErrURLNotAllowed, clip(path), clip(workID), m[r.idGroup])
 		}
 		gotPage := 0
 		if r.pageGroup > 0 {
 			gotPage, _ = strconv.Atoi(m[r.pageGroup])
 		}
 		if gotPage != page {
-			return "", fmt.Errorf("%w: page mismatch", ErrURLNotAllowed)
+			return "", fmt.Errorf("%w: page mismatch: path %s: want %d, got %d", ErrURLNotAllowed, clip(path), page, gotPage)
 		}
 		ext := r.fixedExt
 		if r.extGroup > 0 {
@@ -96,7 +97,46 @@ func (p *Policy) ValidateURL(raw, workID string, page int) (string, error) {
 		}
 		return ext, nil
 	}
-	return "", fmt.Errorf("%w: path %s", ErrURLNotAllowed, path)
+	return "", fmt.Errorf("%w: path %s", ErrURLNotAllowed, clip(path))
+}
+
+// maxURLDetail bounds the URL part of a refusal detail.
+const maxURLDetail = 256
+
+func clip(s string) string {
+	if len(s) <= maxURLDetail {
+		return s
+	}
+	return s[:maxURLDetail] + "…"
+}
+
+// DescribeURL renders a refused URL for an error detail: scheme://host/path
+// only (at most 256 bytes), plus which parts were dropped. Userinfo, query,
+// fragment and opaque data are never echoed.
+func DescribeURL(u *url.URL) string {
+	var s string
+	if u.Opaque != "" {
+		s = u.Scheme + ":<opaque>"
+	} else {
+		s = clip(u.Scheme + "://" + u.Host + u.EscapedPath())
+	}
+	var flags []string
+	if u.User != nil {
+		flags = append(flags, "userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		flags = append(flags, "query")
+	}
+	if u.Fragment != "" {
+		flags = append(flags, "fragment")
+	}
+	if u.Opaque != "" {
+		flags = append(flags, "opaque")
+	}
+	if len(flags) > 0 {
+		s += " (has " + strings.Join(flags, ", ") + ")"
+	}
+	return s
 }
 
 // ParseURL extracts the work ID, page and extension from an allowlisted CDN
@@ -104,7 +144,7 @@ func (p *Policy) ValidateURL(raw, workID string, page int) (string, error) {
 func (p *Policy) ParseURL(raw string) (workID string, page int, ext string, err error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, "", fmt.Errorf("%w: invalid url", ErrURLNotAllowed)
 	}
 	for _, r := range p.pathRules {
 		if m := r.re.FindStringSubmatch(u.EscapedPath()); m != nil {
@@ -116,7 +156,7 @@ func (p *Policy) ParseURL(raw string) (workID string, page int, ext string, err 
 			return workID, page, ext, err
 		}
 	}
-	return "", 0, "", fmt.Errorf("%w: %s", ErrURLNotAllowed, raw)
+	return "", 0, "", fmt.Errorf("%w: %s", ErrURLNotAllowed, DescribeURL(u))
 }
 
 // ValidateWork checks the work's ID, its site metadata and every descriptor.

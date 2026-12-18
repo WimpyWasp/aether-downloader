@@ -40,6 +40,9 @@ type Deps struct {
 	Rev         *Rev
 	Logger      *slog.Logger
 	Fetch       *fetch.Client
+	// Refusals aggregates unauthenticated refusals (routes.Handler creates
+	// it when nil; bootstrap flushes it on shutdown).
+	Refusals *RefusalLog
 
 	Store       *store.Store
 	Root        *os.Root // nil when archive is not configured/usable

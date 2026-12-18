@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -36,14 +35,14 @@ const usage = `aetherd — AetherDownloader local companion daemon
 usage: aetherd <command> [flags]
 
 commands:
-  run                         run in the foreground (logs to stderr and file)
+  run                         run in the foreground (logs to stderr and files)
   wake                        run silently for aether://wake (windowless via aetherdw.exe)
   status                      show daemon status
   stop                        drain and stop the daemon
   token create --site S [--label L]   create a site token (printed once)
   token list                  list site tokens
   token revoke <id>           revoke a site token
-  install [--archive DIR] [--port N] [--idle 15m]
+  install [--archive DIR] [--port N] [--idle 15m] [--verbose-log on|off]
                               write config.toml and register aether:// (Windows)
   uninstall                   remove the aether:// registration
   probe [--archive DIR] [--live-cdn --pixiv-url U --zerochan-url U]
@@ -51,6 +50,8 @@ commands:
   version                     print version
 
 data directory: $AETHER_DATA_DIR, %LOCALAPPDATA%\Aether (Windows) or ~/.local/share/aether
+logs: <data directory>/logs/errors-*.log (always; 30 days) and verbose-*.log
+      (install --verbose-log on; 30 days or 10 MB in total)
 `
 
 // Main runs the aetherd CLI and returns the exit code.
@@ -101,18 +102,6 @@ func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
-func logger(dataDir string, also io.Writer) (*slog.Logger, *os.File, error) {
-	f, err := config.OpenLog(dataDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	var w io.Writer = f
-	if also != nil {
-		w = io.MultiWriter(f, also)
-	}
-	return slog.New(slog.NewJSONHandler(w, nil)), f, nil
-}
-
 func cmdRun(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
@@ -122,23 +111,18 @@ func cmdRun(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return err
-	}
-	log, f, err := logger(dataDir, stderr)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	ctx, cancel := signalContext()
 	defer cancel()
-	return bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, Logger: log})
+	// Bootstrap opens the log files only after it holds the instance lock.
+	return bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, FileLogs: true, Stderr: stderr})
 }
 
 // RunWake is the aether://wake entry point (aetherdw.exe wake). Any extra
 // arguments are ignored: the protocol handler is registered without "%1", and
 // nothing from a URL may influence the daemon. If an instance is already
-// healthy it exits 0; if one is draining it waits (≤5 s) and takes over.
+// healthy it exits 0 without touching the log files; if one is draining it
+// waits (≤5 s) and takes over. Failures after the lock is taken are written
+// to the error log by bootstrap.
 func RunWake(args []string) int {
 	dataDir, err := config.DataDir()
 	if err != nil {
@@ -147,22 +131,13 @@ func RunWake(args []string) int {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return 1
 	}
-	log, f, err := logger(dataDir, nil)
-	if err != nil {
-		return 1
-	}
-	defer f.Close()
-	if len(args) > 0 {
-		log.Warn("wake: ignoring unexpected arguments", "count", len(args))
-	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	err = bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, Logger: log})
+	err = bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, FileLogs: true, IgnoredArgs: len(args)})
 	if errors.Is(err, bootstrap.ErrAlreadyRunning) {
 		return 0
 	}
 	if err != nil {
-		log.Error("wake failed", "err", err)
 		return 1
 	}
 	return 0
@@ -363,8 +338,12 @@ func cmdInstall(args []string, stdout io.Writer) error {
 	archive := fs.String("archive", "", "absolute archive root directory")
 	port := fs.Int("port", 0, "loopback port (default 17841)")
 	idle := fs.String("idle", "", `idle timeout ("15m"; "0" = never)`)
+	verbose := fs.String("verbose-log", "", `verbose log: "on" or "off" (error log is always on)`)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *verbose != "" && *verbose != "on" && *verbose != "off" {
+		return fmt.Errorf("install: --verbose-log must be on or off")
 	}
 	dataDir, err := config.DataDir()
 	if err != nil {
@@ -387,6 +366,9 @@ func cmdInstall(args []string, stdout io.Writer) error {
 	}
 	if *idle != "" {
 		cfg.IdleTimeout = *idle
+	}
+	if *verbose != "" {
+		cfg.VerboseLog = *verbose == "on"
 	}
 	if err := config.Save(dataDir, cfg); err != nil {
 		return err

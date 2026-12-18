@@ -91,9 +91,17 @@ type harness struct {
 	cdn     *cdn
 	cancel  context.CancelFunc
 	done    chan error
+	stopped bool
 }
 
 func start(t *testing.T, idle string, fo fetch.Options, addr string, dataDir string) *harness {
+	t.Helper()
+	return startWith(t, idle, fo, addr, dataDir, nil)
+}
+
+// startWith is start with a hook that adjusts the options (config and
+// logging) before Start.
+func startWith(t *testing.T, idle string, fo fetch.Options, addr string, dataDir string, mod func(*bootstrap.Options)) *harness {
 	t.Helper()
 	if dataDir == "" {
 		dataDir = t.TempDir()
@@ -110,7 +118,7 @@ func start(t *testing.T, idle string, fo fetch.Options, addr string, dataDir str
 		addr = "127.0.0.1:0"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a, err := bootstrap.Start(ctx, bootstrap.Options{
+	opts := bootstrap.Options{
 		Version: "test", DataDir: dataDir, Config: cfg, Addr: addr,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Fetch:    fo,
@@ -122,7 +130,11 @@ func start(t *testing.T, idle string, fo fetch.Options, addr string, dataDir str
 			Tick:    20 * time.Millisecond,
 			Spacing: map[string]time.Duration{"zerochan": 20 * time.Millisecond},
 		},
-	})
+	}
+	if mod != nil {
+		mod(&opts)
+	}
+	a, err := bootstrap.Start(ctx, opts)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -143,6 +155,10 @@ func start(t *testing.T, idle string, fo fetch.Options, addr string, dataDir str
 }
 
 func (h *harness) stop() {
+	if h.stopped {
+		return
+	}
+	h.stopped = true
 	h.cancel()
 	select {
 	case <-h.done:

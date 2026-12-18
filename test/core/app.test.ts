@@ -23,6 +23,7 @@ beforeEach(() => {
   gm.store.set('settings', { daemonToken: 'token' });
   app = new AetherApp({ site: 'testsite', defaults: BASE_DEFAULTS });
   app.client.setState('ready');
+  app.client.noteIdleRemaining(15 * 60_000); // fresh: no wake needed before work
   current = job('existing', { status: 'collecting' });
   vi.spyOn(app.client, 'ping').mockResolvedValue('ready');
   vi.spyOn(app.client, 'getJob').mockImplementation(async () => ({ job: current, outputs: null }));

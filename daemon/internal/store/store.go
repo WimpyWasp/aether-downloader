@@ -59,6 +59,136 @@ type Store struct {
 	db  *sql.DB
 	rev RevSource
 	Now func() time.Time
+
+	// OnJobDone, when set, receives one summary each time a job becomes
+	// done: sealed or canceled with no output left queued, running,
+	// prepared or waiting for a retry. It is called after the commit of the
+	// change that finished the job. A repair or retry that reopens a job
+	// leads to a later second summary. nil (verbose logging off) skips the
+	// extra queries entirely. Set it before the store is shared.
+	OnJobDone func(JobSummary)
+}
+
+// JobSummary describes a job that just became done.
+type JobSummary struct {
+	JobID      string
+	Site       string
+	Kind       string
+	Canceled   bool
+	SealReason string
+	Works      int
+	Outputs    int
+	ByState    map[string]int // saved, skipped, failed, needs_browser, unknown, canceled
+	Duration   time.Duration  // since job creation
+}
+
+// jobDone reports whether the job is sealed or canceled with nothing left
+// to run. Missing jobs are not done.
+func jobDone(ctx context.Context, tx *sql.Tx, jobID string) (bool, error) {
+	var closed, open bool
+	err := tx.QueryRowContext(ctx, `SELECT (sealed = 1 OR canceled = 1),
+		EXISTS(SELECT 1 FROM outputs WHERE job_id = jobs.id AND state IN ('queued','running','retry_wait','prepared'))
+		FROM jobs WHERE id = ?`, jobID).Scan(&closed, &open)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return closed && !open, err
+}
+
+func (s *Store) summarize(ctx context.Context, tx *sql.Tx, jobID string) (JobSummary, error) {
+	sum := JobSummary{JobID: jobID, ByState: map[string]int{}}
+	var created int64
+	if err := tx.QueryRowContext(ctx, `SELECT site, kind, canceled, COALESCE(seal_reason,''), works, created_at FROM jobs WHERE id = ?`, jobID).
+		Scan(&sum.Site, &sum.Kind, &sum.Canceled, &sum.SealReason, &sum.Works, &created); err != nil {
+		return sum, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT state, COUNT(*) FROM outputs WHERE job_id = ? GROUP BY state`, jobID)
+	if err != nil {
+		return sum, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return sum, err
+		}
+		sum.ByState[st] = n
+		sum.Outputs += n
+	}
+	sum.Duration = time.Duration(s.now()-created) * time.Millisecond
+	return sum, rows.Err()
+}
+
+// doneTracker collects jobs that become done inside one transaction.
+type doneTracker struct {
+	s      *Store
+	before map[string]bool
+	done   []JobSummary
+}
+
+// track records a job's done state before the transaction changes it.
+// No-op (and no query) when OnJobDone is nil.
+func (d *doneTracker) track(ctx context.Context, tx *sql.Tx, jobID string) error {
+	if d.s.OnJobDone == nil {
+		return nil
+	}
+	if d.before == nil {
+		d.before = map[string]bool{}
+	}
+	if _, ok := d.before[jobID]; ok {
+		return nil
+	}
+	v, err := jobDone(ctx, tx, jobID)
+	d.before[jobID] = v
+	return err
+}
+
+// settle compares each tracked job after the change.
+func (d *doneTracker) settle(ctx context.Context, tx *sql.Tx) error {
+	for id, was := range d.before {
+		if was {
+			continue
+		}
+		now, err := jobDone(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if now {
+			sum, err := d.s.summarize(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			d.done = append(d.done, sum)
+		}
+	}
+	return nil
+}
+
+// emit runs after commit.
+func (d *doneTracker) emit() {
+	for _, sum := range d.done {
+		d.s.OnJobDone(sum)
+	}
+}
+
+// txDone runs fn in a transaction with done tracking for the jobs fn
+// declares through track, and emits summaries after commit.
+func (s *Store) txDone(ctx context.Context, fn func(tx *sql.Tx, d *doneTracker) error) error {
+	d := &doneTracker{s: s}
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if err := fn(tx, d); err != nil {
+			return err
+		}
+		if s.OnJobDone == nil {
+			return nil
+		}
+		return d.settle(ctx, tx)
+	})
+	if err == nil && s.OnJobDone != nil {
+		d.emit()
+	}
+	return err
 }
 
 // OpenDB opens (creating) the SQLite database with WAL, a busy timeout,
@@ -137,7 +267,7 @@ type NewJob struct {
 // *CollectingExistsError; one idle for CollectingStaleAfter is auto-sealed
 // (seal_reason "stale") so its accepted outputs still finish.
 func (s *Store) CreateJob(ctx context.Context, n NewJob) (job *models.Job, created bool, err error) {
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.txDone(ctx, func(tx *sql.Tx, d *doneTracker) error {
 		var site, digest string
 		e := tx.QueryRowContext(ctx, `SELECT site, request_digest FROM jobs WHERE id = ?`, n.ID).Scan(&site, &digest)
 		if e == nil {
@@ -162,6 +292,9 @@ func (s *Store) CreateJob(ctx context.Context, n NewJob) (job *models.Job, creat
 			if e == nil {
 				if now-activity < CollectingStaleAfter.Milliseconds() {
 					return &CollectingExistsError{JobID: otherID}
+				}
+				if e := d.track(ctx, tx, otherID); e != nil {
+					return e
 				}
 				if _, e := tx.ExecContext(ctx, `UPDATE jobs SET sealed = 1, seal_reason = 'stale',
 					final_seq = (SELECT MAX(seq) FROM chunk_receipts WHERE job_id = ?) WHERE id = ?`, otherID, otherID); e != nil {
@@ -496,12 +629,15 @@ func (s *Store) ApplyAction(ctx context.Context, jobID, site, digest string, a m
 		return nil, fmt.Errorf("%w: seal requires -1 <= finalSeq <= %d", ErrBadRequest, MaxChunkSeq)
 	}
 	res := &ActionResult{}
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.txDone(ctx, func(tx *sql.Tx, d *doneTracker) error {
 		j, e := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE id = ? AND site = ?`, jobID, site))
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if e != nil {
+			return e
+		}
+		if e := d.track(ctx, tx, jobID); e != nil {
 			return e
 		}
 		var dg, stored string
@@ -842,7 +978,10 @@ func (s *Store) MarkPrepared(ctx context.Context, id int64, length int64, sha st
 // MarkSaved finalises an output and records (or, for owned sidecars,
 // updates) its placement in the same transaction.
 func (s *Store) MarkSaved(ctx context.Context, o *models.Output, length int64, sha string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.txDone(ctx, func(tx *sql.Tx, d *doneTracker) error {
+		if err := d.track(ctx, tx, o.JobID); err != nil {
+			return err
+		}
 		now := s.now()
 		if _, err := tx.ExecContext(ctx, `UPDATE outputs SET state = 'saved', temp_path = NULL, length = ?, sha256 = ?, error = NULL, updated_at = ? WHERE id = ?`,
 			length, sha, now, o.ID); err != nil {
@@ -877,9 +1016,12 @@ func (s *Store) ClearTemp(ctx context.Context, id int64) error {
 }
 
 func (s *Store) setOutput(ctx context.Context, id int64, set string, args ...any) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.txDone(ctx, func(tx *sql.Tx, d *doneTracker) error {
 		var jobID string
 		if err := tx.QueryRowContext(ctx, `SELECT job_id FROM outputs WHERE id = ?`, id).Scan(&jobID); err != nil {
+			return err
+		}
+		if err := d.track(ctx, tx, jobID); err != nil {
 			return err
 		}
 		args = append(args, s.now(), id)

@@ -21,6 +21,9 @@ type Lifecycle struct {
 	stop     chan struct{}
 	once     sync.Once
 	Now      func() time.Time
+	// Busy reports in-process work (running outputs) that keeps the daemon
+	// awake; Remaining then reports the full idle timeout. Optional.
+	busy atomic.Pointer[func() bool]
 }
 
 // NewLifecycle creates a lifecycle with the given idle timeout (0 = never).
@@ -49,6 +52,30 @@ func (l *Lifecycle) Enter(touch bool) (leave func(), ok bool) {
 		l.last.Store(l.Now().UnixNano())
 	}
 	return func() { l.inflight.Add(-1) }, true
+}
+
+// SetBusy installs the in-process busy probe used by Remaining.
+func (l *Lifecycle) SetBusy(f func() bool) { l.busy.Store(&f) }
+
+// IdleTimeout returns the configured idle timeout (0 = never).
+func (l *Lifecycle) IdleTimeout() time.Duration { return l.idle }
+
+// Remaining returns how long until the daemon may begin an idle shutdown if
+// no further activity arrives (never negative), or -1 when idle shutdown is
+// disabled. Shutdown happens at the next idle tick after that point, and
+// never while work is runnable.
+func (l *Lifecycle) Remaining() time.Duration {
+	if l.idle <= 0 {
+		return -1
+	}
+	if f := l.busy.Load(); f != nil && (*f)() {
+		return l.idle
+	}
+	rem := l.idle - l.Now().Sub(time.Unix(0, l.last.Load()))
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
 // Touch records activity without a request (e.g. worker progress).

@@ -2,7 +2,8 @@
 // multi-page works require /pages (MV3 bug #7), ugoira requires ugoira_meta
 // with originalSrc (bug #9), and every failure is an explicit result.
 import type { PixivMeta, UgoiraFrame, WorkFacts } from '../../core/daemon/types.ts';
-import type { IllustBody, PixivApi } from './api.ts';
+import { RateLimitedError } from '../../core/net/http.ts';
+import { PixivApiError, type IllustBody, type PixivApi } from './api.ts';
 import type { PixivRoute } from './routes.ts';
 
 export type FailReason =
@@ -14,7 +15,34 @@ export type FailReason =
   | 'ugoira_original_missing'
   | 'ugoira_frames_missing';
 
-export type WorkResult = { ok: true; work: WorkFacts } | { ok: false; workId: string; reason: FailReason; detail?: string };
+export interface WorkFailure {
+  ok: false;
+  workId: string;
+  reason: FailReason;
+  detail?: string;
+  /** HTTP status of the failed Pixiv request (200 for an {error:true} body). */
+  status?: number;
+  /** Pixiv's own error text, verbatim (short; no guessing of the cause). */
+  message?: string;
+  /** Set when Pixiv answered 429: the shared cooldown ends at this epoch ms. */
+  rateLimitedUntil?: number;
+}
+
+export type WorkResult = { ok: true; work: WorkFacts } | WorkFailure;
+
+/**
+ * A failed single-click resolution as an error: a 429 becomes a
+ * RateLimitedError (the batch crawl keeps getting a plain result and goes
+ * on), anything else carries the HTTP status and Pixiv's own message.
+ */
+export function singleError(r: WorkFailure): Error {
+  if (r.rateLimitedUntil) return new RateLimitedError(r.rateLimitedUntil);
+  const parts = [r.reason.replace(/_/g, ' ')];
+  if (r.status && r.status !== 200) parts.push(`HTTP ${r.status}`);
+  if (r.message) parts.push(`Pixiv: ${r.message}`);
+  else if (r.detail && !r.status) parts.push(r.detail);
+  return new Error(`#${r.workId}: ${parts.join(' — ')}`);
+}
 
 export function workType(illustType: number): PixivMeta['type'] {
   return illustType === 2 ? 'ugoira' : illustType === 1 ? 'manga' : 'illustration';
@@ -45,6 +73,19 @@ function errDetail(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Failure result for a caught Pixiv request error (never rethrows). */
+function failure(id: string, reason: FailReason, err: unknown): WorkFailure {
+  const f: WorkFailure = { ok: false, workId: id, reason, detail: errDetail(err) };
+  if (err instanceof RateLimitedError) {
+    f.status = 429;
+    f.rateLimitedUntil = err.until;
+  } else if (err instanceof PixivApiError) {
+    f.status = err.status;
+    if (err.pixivMessage) f.message = err.pixivMessage;
+  }
+  return f;
+}
+
 /** A non-empty frame table of {file, delay} entries, or null. */
 function validFrames(raw: unknown): UgoiraFrame[] | null {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10000) return null;
@@ -64,7 +105,7 @@ export async function resolveWork(id: string, api: PixivApi, signal?: AbortSigna
     b = await api.illust(id, signal);
   } catch (err) {
     if (signal?.aborted) throw err;
-    return { ok: false, workId: id, reason: 'illust_unavailable', detail: errDetail(err) };
+    return failure(id, 'illust_unavailable', err);
   }
   const meta = toPixivMeta(b);
   const title = b.title ?? b.illustTitle ?? '';
@@ -76,7 +117,7 @@ export async function resolveWork(id: string, api: PixivApi, signal?: AbortSigna
       u = await api.ugoiraMeta(id, signal);
     } catch (err) {
       if (signal?.aborted) throw err;
-      return { ok: false, workId: id, reason: 'ugoira_meta_unavailable', detail: errDetail(err) };
+      return failure(id, 'ugoira_meta_unavailable', err);
     }
     if (!u.originalSrc) return { ok: false, workId: id, reason: 'ugoira_original_missing' };
     // The daemon cannot rebuild an animation without its frame table: never
@@ -100,7 +141,7 @@ export async function resolveWork(id: string, api: PixivApi, signal?: AbortSigna
       pages = await api.pages(id, signal);
     } catch (err) {
       if (signal?.aborted) throw err;
-      return { ok: false, workId: id, reason: 'pages_unavailable', detail: errDetail(err) };
+      return failure(id, 'pages_unavailable', err);
     }
     const urls = pages.map((p) => p.urls.original ?? null);
     if (urls.length < count || urls.some((u) => !u)) return { ok: false, workId: id, reason: 'pages_incomplete', detail: `${urls.filter(Boolean).length}/${count}` };

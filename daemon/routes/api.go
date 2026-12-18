@@ -45,9 +45,13 @@ func API(r *httpx.Router) {
 }
 
 // Handler builds the full HTTP handler: global Host and CORS enforcement
-// wrapping the router, so unknown paths get the same treatment.
+// wrapping the router, so unknown paths get the same treatment, all inside
+// the aggregated log of unauthenticated refusals.
 func Handler(deps *app.Deps) http.Handler {
 	r := httpx.NewRouter(deps)
 	API(r)
-	return middleware.HostCheck(deps, middleware.NoCORS(r))
+	if deps.Refusals == nil {
+		deps.Refusals = app.NewRefusalLog(deps.Logger)
+	}
+	return middleware.Refusals(deps, middleware.HostCheck(deps, middleware.NoCORS(r)))
 }

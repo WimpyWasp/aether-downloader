@@ -211,3 +211,40 @@ describe('work resolution', () => {
     expect(thumbToRegular('https://i.pximg.net/c/250x250_80_a2/custom-thumb/img/2024/01/02/03/04/05/111_p0_custom1200.jpg')).toContain('/img-master/img/2024/01/02/03/04/05/111_p0_master1200.jpg');
   });
 });
+
+describe('single-click failure detail (v1.1.1)', () => {
+  it('a 429 is a result for the batch crawl and a RateLimitedError for a single click', async () => {
+    const { RateLimitedError } = await import('../../src/core/net/http.ts');
+    const { singleError } = await import('../../src/sites/pixiv/collect.ts');
+    const until = Date.now() + 60_000;
+    let n = 0;
+    const api = new PixivApi(async (path) => {
+      n++;
+      if (path === '/ajax/illust/111') throw new RateLimitedError(until);
+      return { error: false, body: illust({ id: path.split('/').pop()!, urls: { original: `${ORIG}/${path.split('/').pop()}_p0.png` } }) };
+    });
+    // batch: keeps going past the rate-limited work
+    const results = [];
+    for (const id of ['111', '112']) results.push(await resolveWork(id, api));
+    expect(results[0]).toMatchObject({ ok: false, reason: 'illust_unavailable', status: 429, rateLimitedUntil: until });
+    expect(results[1]).toMatchObject({ ok: true });
+    expect(n).toBe(2);
+    // single: the same result becomes a RateLimitedError with the cooldown end
+    const err = singleError(results[0] as Parameters<typeof singleError>[0]);
+    expect(err).toBeInstanceOf(RateLimitedError);
+    expect((err as InstanceType<typeof RateLimitedError>).until).toBe(until);
+  });
+
+  it('keeps the HTTP status and Pixiv message, without guessing the cause', async () => {
+    const { PixivApiError } = await import('../../src/sites/pixiv/api.ts');
+    const { singleError } = await import('../../src/sites/pixiv/collect.ts');
+    const api = new PixivApi(async () => {
+      throw new PixivApiError('/ajax/illust/111', 404, 'HTTP 404: 該当作品は削除されたか、存在しない作品IDです。', '該当作品は削除されたか、存在しない作品IDです。');
+    });
+    const r = await resolveWork('111', api);
+    expect(r).toMatchObject({ ok: false, status: 404, message: '該当作品は削除されたか、存在しない作品IDです。' });
+    const msg = singleError(r as Parameters<typeof singleError>[0]).message;
+    expect(msg).toContain('HTTP 404');
+    expect(msg).toContain('Pixiv: 該当作品');
+  });
+});

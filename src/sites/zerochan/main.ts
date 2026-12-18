@@ -64,12 +64,15 @@ function main(): void {
   const downloadItem = (li: Element, workId: string): void => {
     const character = extractCharacter(document);
     const item = parseListingItem(li, location.href) ?? { workId, thumbUrl: null, fullUrl: null, inferred: false, meta: null };
-    if (item.workId !== workId) return;
+    if (item.workId !== workId) {
+      app.clickMissed(workId, 'thumbnail');
+      return;
+    }
     app.submitSingle(`Zerochan #${workId}`, async () => {
       const r = await resolveItem(item, character, limiter);
       if (!r.ok) throw new Error(`Original unavailable for #${workId}`);
       return r.work;
-    });
+    }, { workId, cooldownUntil: () => limiter.cooldownUntil(), siteLabel: 'Zerochan' });
   };
 
   // ─── Thumbnail button + hover preview (all pages with a grid) ─────
@@ -78,6 +81,7 @@ function main(): void {
     selector: THUMB,
     getWorkId: (li) => itemWorkId(li, location.href),
     onActivate: (li, workId) => downloadItem(li, workId),
+    onMiss: (workId) => app.clickMissed(workId, 'thumbnail'),
   });
   hover.attach();
 
@@ -125,7 +129,7 @@ function main(): void {
               ...(d.height ? { height: d.height } : {}),
             },
           } satisfies WorkFacts;
-        });
+        }, { workId: params.id, cooldownUntil: () => limiter.cooldownUntil(), siteLabel: 'Zerochan' });
       } });
       return () => action.dispose();
     },

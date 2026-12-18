@@ -178,6 +178,9 @@ func (s *Scheduler) dispatch(ctx context.Context) {
 			}
 			o, err := s.deps.Store.Claim(ctx, name, false, fsx.TempPath)
 			if err != nil || o == nil {
+				if err != nil && ctx.Err() == nil {
+					s.deps.Logger.Error("claim sidecar", "site", name, "err", err)
+				}
 				break
 			}
 			s.mu.Lock()

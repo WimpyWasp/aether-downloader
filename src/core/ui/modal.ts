@@ -1,6 +1,7 @@
 // In-shadow modals: Daemon Pairing & Wake card, Settings (UI prefs + daemon
 // folder template with a live /v1/plan dry run), and the Batch Review &
 // Confirm dialog that replaces window.confirm (MV3 bug #20).
+import type { ActivityLog } from '../activity.ts';
 import { STATE_LABEL, type DaemonClient, DaemonError } from '../daemon/client.ts';
 import type { PlanResponse, WorkFacts } from '../daemon/types.ts';
 import type { SettingsStore, UiSettings } from '../settings.ts';
@@ -191,6 +192,41 @@ export interface SettingsModalOptions extends ActivationOptions {
   onClearToken: () => void;
   /** The site draws archive badges: show their on/off setting. */
   badges?: boolean;
+  /** Recent download clicks and their results (Copy / Clear). */
+  activity?: ActivityLog;
+}
+
+/** Settings section: the activity log, newest first, with Copy and Clear. */
+function activitySection(log: ActivityLog): Node[] {
+  const pre = h('pre', { class: 'activity-log', tabindex: '0', 'aria-label': 'Activity log' });
+  const status = h('p', { class: 'hint' });
+  const paint = (): void => {
+    pre.textContent = log.text() || 'No downloads yet.';
+  };
+  paint();
+  const copy = button('Copy', () => {
+    const text = log.text();
+    const done = (ok: boolean): void => {
+      status.textContent = ok ? 'Copied.' : 'Copy failed: select the text above and copy it.';
+    };
+    try {
+      void navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
+    } catch {
+      done(false);
+    }
+  });
+  const clear = button('Clear', () => {
+    log.clear();
+    paint();
+    status.textContent = 'Cleared.';
+  }, 'btn-danger');
+  return [
+    h('h2', {}, 'Activity log'),
+    h('p', { class: 'hint' }, 'Your recent download clicks and what happened to them. It holds no token, titles, tags or page addresses.'),
+    pre,
+    h('div', { class: 'hud-actions' }, copy, clear),
+    status,
+  ];
 }
 
 type NumKey = 'daemonPort' | 'maxPages' | 'previewDelay' | 'previewMaxHeight' | 'previewMaxWidth';
@@ -305,6 +341,7 @@ export function openSettingsModal(root: UiRoot, opts: SettingsModalOptions): Mod
       preview,
       tplStatus,
       h('div', { class: 'hud-actions' }, gatedButton('Save template', () => saveTemplate(false), opts), gatedButton('Reset to default', () => saveTemplate(true), opts)),
+      ...(opts.activity ? activitySection(opts.activity) : []),
     ],
     actions: [
       button('Pairing…', () => opts.openPairing()),

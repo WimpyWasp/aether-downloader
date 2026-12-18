@@ -52,7 +52,11 @@ export async function waitUntilReady(client: DaemonClient, opts: WakeOptions = {
     const left = deadline - now();
     if (left <= 0) break;
     const s = await client.ping({ timeoutMs: Math.min(1500, Math.max(200, left)) });
-    if (s === 'ready' || s === 'auth_error' || s === 'version_mismatch' || s === 'unpaired') return s;
+    if (s === 'ready') {
+      client.setState('ready'); // ping already applied it unless a newer probe won
+      return s;
+    }
+    if (s === 'auth_error' || s === 'version_mismatch' || s === 'unpaired') return s;
     // sleeping (refused) → keep the "waking" label while the process launches
     client.setState(s === 'starting' ? 'starting' : 'waking');
     opts.onProgress?.(client.state);
@@ -69,10 +73,33 @@ export interface WakeGateOptions extends WakeOptions {
   onOutcome?: (o: WakeOutcome) => void;
 }
 
+/** One wake poll per client: a second click while waking joins it. */
+const wakes = new WeakMap<DaemonClient, Promise<WakeOutcome>>();
+
+function sharedWait(client: DaemonClient, opts: WakeOptions): Promise<WakeOutcome> {
+  let p = wakes.get(client);
+  if (!p) {
+    p = waitUntilReady(client, opts).finally(() => wakes.delete(client));
+    wakes.set(client, p);
+  }
+  return p;
+}
+
+/** A wake poll is in progress for this client. */
+export function isWaking(client: DaemonClient): boolean {
+  return wakes.has(client);
+}
+
 /**
  * Run `task` once the daemon is ready, waking it from the current gesture if
  * needed. MUST be called synchronously from a trusted event handler: the
  * wake anchor is clicked before this function returns.
+ *
+ * A "ready" state that is close to the daemon's idle deadline counts as
+ * asleep (the daemon may have exited since the last response). `onOutcome`
+ * runs exactly once for every call, including the unpaired / re-pair case.
+ * The returned promise never rejects for a wake failure: it resolves
+ * undefined when the task did not run.
  */
 export function runWithDaemon<T>(
   client: DaemonClient,
@@ -82,16 +109,18 @@ export function runWithDaemon<T>(
 ): Promise<T | undefined> {
   const s = client.state;
   if (s === 'unpaired' || s === 'auth_error') {
+    opts.onOutcome?.(s);
     opts.onNeedsPairing();
     return Promise.resolve(undefined);
   }
   let ready: Promise<WakeOutcome>;
-  if (s === 'sleeping' || s === 'unreachable') {
+  const stale = s === 'ready' && client.idleStale();
+  if ((s === 'sleeping' || s === 'unreachable' || stale) && !wakes.has(client)) {
     triggerWakeSync(root); // synchronous, still inside the gesture
     client.setState('waking');
-    ready = waitUntilReady(client, opts);
-  } else if (s === 'waking' || s === 'starting') {
-    ready = waitUntilReady(client, opts);
+    ready = sharedWait(client, opts);
+  } else if (s === 'waking' || s === 'starting' || s === 'sleeping' || s === 'unreachable' || stale) {
+    ready = sharedWait(client, opts);
   } else if (s === 'version_mismatch') {
     ready = Promise.resolve('version_mismatch');
   } else {

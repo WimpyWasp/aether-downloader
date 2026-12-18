@@ -10,7 +10,11 @@
 //
 // Shutdown (signal, admin stop, idle drain) runs in reverse: stop accepting,
 // drain HTTP, stop workers (running outputs are requeued), close SQLite and
-// the root, and only then release the lock.
+// the root, close the log files, and only then release the lock.
+//
+// Log files (logs/errors-*.log, logs/verbose-*.log) are opened only after
+// the lock is held, so a wake that finds a running daemon never touches
+// them.
 package bootstrap
 
 import (
@@ -18,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -35,6 +40,7 @@ import (
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/fetch"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/fsx"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/lock"
+	"github.com/WimpyWasp/aether-downloader/daemon/internal/logx"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/sites"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/store"
 	"github.com/WimpyWasp/aether-downloader/daemon/jobs"
@@ -43,11 +49,22 @@ import (
 
 // Options configure Start. Zero values mean production defaults.
 type Options struct {
-	Version     string
-	DataDir     string
-	Config      *config.Config // nil: load from DataDir
-	Addr        string         // listen override, e.g. "127.0.0.1:0" in tests
-	Logger      *slog.Logger
+	Version string
+	DataDir string
+	Config  *config.Config // nil: load from DataDir
+	Addr    string         // listen override, e.g. "127.0.0.1:0" in tests
+	// Logger receives every record. With FileLogs it is added to the file
+	// logs; without, it is the only logger (default: JSON to stderr).
+	Logger *slog.Logger
+	// FileLogs opens the error log (and the verbose log when config.toml
+	// sets verboseLog) under <DataDir>/logs once the lock is held.
+	FileLogs bool
+	// Stderr receives INFO and up from the moment Start runs (aetherd run).
+	Stderr io.Writer
+	// IgnoredArgs is logged as a warning once the logs are open (wake).
+	IgnoredArgs int
+	// LogOptions overrides file log limits (tests).
+	LogOptions  logx.Options
 	Fetch       fetch.Options
 	Scheduler   jobs.Options
 	LockName    string
@@ -72,6 +89,7 @@ type App struct {
 	cancel   context.CancelFunc
 	sched    *jobs.Scheduler
 	schedWG  sync.WaitGroup
+	logs     *logx.Logs
 }
 
 // Start brings the daemon up to "serving ping" and continues the cold start
@@ -88,14 +106,23 @@ func Start(ctx context.Context, o Options) (*App, error) {
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	if o.Logger == nil {
-		o.Logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	// Until the lock is held, only stderr (or the caller's logger) is used.
+	pre := o.Logger
+	if pre == nil && !o.FileLogs {
+		pre = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+	if pre == nil {
+		var w io.Writer = io.Discard
+		if o.Stderr != nil {
+			w = o.Stderr
+		}
+		pre = slog.New(slog.NewJSONHandler(w, nil))
 	}
 	cfg := o.Config
 	if cfg == nil {
 		c, err := config.Load(o.DataDir)
 		if err != nil {
-			return nil, err
+			return nil, preLockFailure(o, nil, "load config", err)
 		}
 		cfg = c
 	}
@@ -105,7 +132,7 @@ func Start(ctx context.Context, o Options) (*App, error) {
 	}
 	adminTok, err := EnsureAdminToken(o.DataDir)
 	if err != nil {
-		return nil, err
+		return nil, preLockFailure(o, cfg, "admin token", err)
 	}
 
 	l, running, err := lock.Acquire(ctx, lock.Options{
@@ -115,14 +142,29 @@ func Start(ctx context.Context, o Options) (*App, error) {
 		Healthy: HealthyProbe(addr, adminTok),
 	})
 	if err != nil {
-		return nil, err
+		return nil, err // not ours to log: another instance may own the logs
 	}
 	if running {
 		return nil, ErrAlreadyRunning
 	}
-	ln, err := listen(ctx, addr)
+	logs, log, err := openLogs(o, cfg, pre)
 	if err != nil {
 		l.Release()
+		return nil, err
+	}
+	release := func() {
+		if logs != nil {
+			logs.Close()
+		}
+		l.Release()
+	}
+	if o.IgnoredArgs > 0 {
+		log.Warn("wake: ignoring unexpected arguments", "count", o.IgnoredArgs)
+	}
+	ln, err := listen(ctx, addr)
+	if err != nil {
+		log.Error("listen failed", "err", err)
+		release()
 		return nil, err
 	}
 
@@ -136,12 +178,13 @@ func Start(ctx context.Context, o Options) (*App, error) {
 		Tokens:      &app.Tokens{},
 		Life:        app.NewLifecycle(cfg.Idle()),
 		Rev:         &app.Rev{},
-		Logger:      o.Logger,
+		Logger:      log,
 		Fetch:       fetch.New(o.Fetch),
 	}
+	deps.Refusals = app.NewRefusalLog(log)
 	deps.Tokens.SetAdmin(adminTok)
 
-	a := &App{Deps: deps, opts: o, lock: l, ln: ln, serveErr: make(chan error, 1), initDone: make(chan struct{})}
+	a := &App{Deps: deps, opts: o, lock: l, ln: ln, serveErr: make(chan error, 1), initDone: make(chan struct{}), logs: logs}
 	a.srv = &http.Server{
 		Handler:           routes.Handler(deps),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -149,15 +192,66 @@ func Start(ctx context.Context, o Options) (*App, error) {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
-		ErrorLog:          slog.NewLogLogger(o.Logger.Handler(), slog.LevelWarn),
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 	go func() { a.serveErr <- a.srv.Serve(ln) }()
-	o.Logger.Info("serving", "addr", deps.HostPort, "incarnation", deps.Incarnation, "pid", os.Getpid())
+	log.Info("serving", "addr", deps.HostPort, "incarnation", deps.Incarnation, "pid", os.Getpid(), "version", o.Version,
+		"verboseLog", cfg.VerboseLog)
 
 	bg, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	a.cancel = cancel
 	go a.coldStart(bg)
 	return a, nil
+}
+
+// openLogs opens the file logs (FileLogs) once the lock is held and returns
+// the logger every component uses from then on.
+func openLogs(o Options, cfg *config.Config, pre *slog.Logger) (*logx.Logs, *slog.Logger, error) {
+	if !o.FileLogs {
+		return nil, pre, nil
+	}
+	lo := o.LogOptions
+	lo.Dir = config.LogDir(o.DataDir)
+	lo.Verbose = cfg.VerboseLog
+	lo.Also = o.Stderr
+	if o.Logger != nil {
+		lo.Extra = o.Logger.Handler()
+	}
+	logs, err := logx.Open(lo)
+	if err != nil {
+		pre.Error("open logs", "err", err)
+		return nil, nil, fmt.Errorf("open logs: %w", err)
+	}
+	return logs, logs.Logger, nil
+}
+
+// preLockFailure records a startup failure that happened before the lock
+// was taken (bad config.toml, unreadable admin token). A windowless wake has
+// no other way to report it, so when no instance holds the lock it is taken
+// briefly to write one line to the error log; when one does, nothing is
+// written (that instance owns the logs).
+func preLockFailure(o Options, cfg *config.Config, what string, cause error) error {
+	err := fmt.Errorf("%s: %w", what, cause)
+	if !o.FileLogs {
+		return err
+	}
+	name := o.LockName
+	if name == "" {
+		name = lock.DefaultName
+	}
+	l, lerr := lock.TryAcquire(name, config.LockPath(o.DataDir))
+	if lerr != nil {
+		return err
+	}
+	defer l.Release()
+	lo := o.LogOptions
+	lo.Dir = config.LogDir(o.DataDir)
+	lo.Verbose = cfg != nil && cfg.VerboseLog
+	if logs, e := logx.Open(lo); e == nil {
+		logs.Logger.Error("startup failed", "stage", what, "err", cause)
+		logs.Close()
+	}
+	return err
 }
 
 // listen binds IPv4 loopback. Go's default listener sets SO_REUSEADDR only
@@ -221,6 +315,25 @@ func (a *App) initState(ctx context.Context) error {
 		return err
 	}
 	d.Tokens.SetSiteTokens(toks)
+	if d.Config.VerboseLog && d.Logger.Enabled(ctx, slog.LevelInfo) {
+		log := d.Logger
+		st.OnJobDone = func(sum store.JobSummary) {
+			attrs := []any{"job", sum.JobID, "site", sum.Site, "kind", sum.Kind, "works", sum.Works, "outputs", sum.Outputs,
+				"duration", sum.Duration.Round(time.Millisecond).String()}
+			for _, k := range []string{"saved", "skipped", "failed", "needs_browser", "unknown", "canceled"} {
+				if n := sum.ByState[k]; n > 0 {
+					attrs = append(attrs, k, n)
+				}
+			}
+			if sum.Canceled {
+				attrs = append(attrs, "jobCanceled", true)
+			}
+			if sum.SealReason != "" {
+				attrs = append(attrs, "sealReason", sum.SealReason)
+			}
+			log.Info("job finished", attrs...)
+		}
+	}
 	d.Store = st
 
 	root, vol, code, why := OpenArchive(d.Config.ArchiveRoot)
@@ -242,6 +355,8 @@ func (a *App) initState(ctx context.Context) error {
 
 	a.sched = jobs.New(d, a.opts.Scheduler)
 	d.Queue = a.sched
+	sched := a.sched
+	d.Life.SetBusy(func() bool { return sched.Active() > 0 })
 	a.schedWG.Add(2)
 	go func() { defer a.schedWG.Done(); a.sched.Run(ctx) }()
 	go func() { defer a.schedWG.Done(); a.idleLoop(ctx) }()
@@ -334,8 +449,12 @@ func (a *App) shutdown() error {
 	if a.Deps.Root != nil {
 		a.Deps.Root.Close()
 	}
-	err := a.lock.Release()
+	a.Deps.Refusals.Flush()
 	a.Deps.Logger.Info("stopped")
+	if a.logs != nil {
+		a.logs.Close() // before the lock: the next instance may open them
+	}
+	err := a.lock.Release()
 	if a.initErr != nil {
 		return a.initErr
 	}

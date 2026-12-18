@@ -39,6 +39,8 @@ export class Dock {
   private owner: object | null = null;
   private onAction: ((e: MouseEvent) => void) | null = null;
   private readonly unsubs: Array<() => void>;
+  /** A real click reached the action while no route owned it (SPA navigation). */
+  onMiss: (() => void) | null = null;
 
   constructor(
     root: UiRoot,
@@ -52,7 +54,11 @@ export class Dock {
     this.status.addEventListener('click', () => onStatusClick());
     this.action = h('button', { type: 'button', class: 'dock-action', hidden: true });
     this.action.addEventListener('click', (e) => {
-      if (!isUserActivation(e, this.opts) || !this.onAction) return;
+      if (!isUserActivation(e, this.opts)) return;
+      if (!this.onAction) {
+        this.onMiss?.();
+        return;
+      }
       this.onAction(e);
     });
     this.hudSlot = h('div', { class: 'dock-hud' });

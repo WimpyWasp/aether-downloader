@@ -8,6 +8,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/app"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/httpx"
@@ -63,20 +65,31 @@ func AuthToken(scope Scope) httpx.Middleware {
 			raw := r.Header.Get(TokenHeader)
 			p, ok := r.Deps.Tokens.Lookup(raw)
 			if !ok && raw != "" && !r.Deps.Tokens.SiteTokensLoaded() {
-				return httpx.Status(http.StatusServiceUnavailable).With("Retry-After", "1")
+				return httpx.Status(http.StatusServiceUnavailable).With("Retry-After", "1").With("X-Aether-State", "starting")
+			}
+			deny := func(reason string) *httpx.Response {
+				// The reason is a fixed word for the aggregated refusal log;
+				// nothing from the request is kept.
+				if info := httpx.InfoFrom(r.Context()); info != nil {
+					info.Reason = reason
+				}
+				return httpx.Status(http.StatusUnauthorized)
 			}
 			if !ok {
-				return httpx.Status(http.StatusUnauthorized)
+				if raw == "" {
+					return deny("missing")
+				}
+				return deny("unknown")
 			}
 			switch {
 			case p.Admin && scope == SiteOnly:
-				return httpx.Status(http.StatusUnauthorized)
+				return deny("scope")
 			case !p.Admin && scope == AdminOnly:
-				return httpx.Status(http.StatusUnauthorized)
+				return deny("scope")
 			}
 			if !p.Admin {
 				if _, known := r.Deps.Sites.Get(p.Site); !known {
-					return httpx.Status(http.StatusUnauthorized)
+					return deny("site")
 				}
 			}
 			r.Auth = p
@@ -93,6 +106,60 @@ const (
 	GateActive              // requires ready; counts as activity
 	GatePassive             // requires ready; does NOT count as activity (polls)
 )
+
+// IdleHeader reports, on every response that passed the idle gate, how many
+// milliseconds remain before the daemon may shut down for idleness if no
+// other activity arrives ("off" when idle shutdown is disabled). Passive
+// requests report it without resetting it, so a client can track the
+// deadline without keeping the daemon awake.
+const IdleHeader = "X-Aether-Idle-Remaining"
+
+func idleValue(d time.Duration) string {
+	if d < 0 {
+		return "off"
+	}
+	return strconv.FormatInt(d.Milliseconds(), 10)
+}
+
+// Refusals wraps the whole handler and counts refusals of callers that never
+// presented an accepted token (Host/CORS/401/unknown route). They can come
+// from any web page, so they are aggregated: at most one log line per
+// minute, with counts per status and per 401 reason, and nothing taken from
+// the request (no path, header or token). 503 starting/draining is skipped.
+func Refusals(deps *app.Deps, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, info := httpx.WithInfo(r.Context())
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r.WithContext(ctx))
+		if rec.status < 400 || info.Authed {
+			return
+		}
+		if rec.status == http.StatusServiceUnavailable {
+			if st := w.Header().Get("X-Aether-State"); st == "starting" || st == "draining" {
+				return
+			}
+		}
+		deps.Refusals.Note(rec.status, info.Reason)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status  int
+	written bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.written {
+		s.status, s.written = code, true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	s.written = true
+	return s.ResponseWriter.Write(b)
+}
 
 // IdleGate admits requests through the lifecycle: refused with 503 +
 // X-Aether-State: draining once shutdown began, 503 + Retry-After: 1 before
@@ -111,10 +178,16 @@ func IdleGate(g Gate) httpx.Middleware {
 				return httpx.Status(http.StatusServiceUnavailable).With("X-Aether-State", "draining").With("Retry-After", "1")
 			}
 			defer leave()
+			var resp *httpx.Response
 			if g != GatePing && !r.Deps.Life.Ready() {
-				return httpx.Status(http.StatusServiceUnavailable).With("Retry-After", "1").With("X-Aether-State", "starting")
+				resp = httpx.Status(http.StatusServiceUnavailable).With("Retry-After", "1").With("X-Aether-State", "starting")
+			} else {
+				resp = next(r)
 			}
-			return next(r)
+			if resp == nil {
+				resp = httpx.Status(http.StatusInternalServerError)
+			}
+			return resp.With(IdleHeader, idleValue(r.Deps.Life.Remaining()))
 		}
 	}
 }

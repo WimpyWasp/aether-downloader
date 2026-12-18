@@ -31,6 +31,10 @@ type Config struct {
 	DupMode     string `toml:"dupMode"`
 	MaxPathLen  int    `toml:"maxPathLen"`
 	FFmpeg      string `toml:"ffmpeg,omitempty"`
+	// VerboseLog adds logs/verbose-*.log: successes, lifecycle lines and one
+	// summary per finished job (30 days or 10 MB in total). The error log
+	// (logs/errors-*.log) is always on.
+	VerboseLog bool `toml:"verboseLog,omitempty"`
 
 	idle time.Duration
 }
@@ -166,31 +170,4 @@ func Save(dataDir string, c *Config) error {
 		return err
 	}
 	return os.Rename(tmp, ConfigPath(dataDir))
-}
-
-// RotateLog rotates path at startup when it exceeds maxBytes, keeping keep
-// old files (path.1 newest ... path.keep oldest).
-func RotateLog(path string, maxBytes int64, keep int) error {
-	st, err := os.Stat(path)
-	if err != nil || st.Size() <= maxBytes {
-		return nil
-	}
-	_ = os.Remove(fmt.Sprintf("%s.%d", path, keep))
-	for i := keep - 1; i >= 1; i-- {
-		_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
-	}
-	return os.Rename(path, path+".1")
-}
-
-// OpenLog rotates (>10 MB, keep 3) and opens the daemon log for appending.
-func OpenLog(dataDir string) (*os.File, error) {
-	dir := LogDir(dataDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	p := filepath.Join(dir, "aetherd.log")
-	if err := RotateLog(p, 10<<20, 3); err != nil {
-		return nil, err
-	}
-	return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 }

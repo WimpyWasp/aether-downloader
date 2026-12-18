@@ -12,6 +12,12 @@ export interface HoverButtonOptions extends ActivationOptions {
   getWorkId(el: Element): string | null;
   /** Receives the trusted event (so it may wake the daemon in-gesture). */
   onActivate(target: Element, workId: string, e: MouseEvent | KeyboardEvent): void;
+  /**
+   * A real click or key press could not be matched to the work it was aimed
+   * at (the thumbnail was recycled or removed). Untrusted events never call
+   * it. The click is dropped: it never falls through to another work.
+   */
+  onMiss?(workId: string): void;
   label?: string;
   /** Leave grace for pointer hand-off between thumbnail and button. */
   graceMs?: number;
@@ -24,7 +30,13 @@ export class HoverButton {
   readonly button: HTMLButtonElement;
   private target: Element | null = null;
   private workId: string | null = null;
-  private locked: { target: Element; workId: string } | null = null;
+  /**
+   * The press in progress on the button: set on pointerdown (with pointer
+   * capture, so moving over other thumbnails cannot retarget it), marked
+   * canceled on pointercancel or a release outside the button, consumed by
+   * the click that follows.
+   */
+  private press: { target: Element; workId: string; canceled: boolean } | null = null;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private scrollHidden = false;
   private returnFocus: HTMLElement | null = null;
@@ -35,13 +47,36 @@ export class HoverButton {
     const label = opts.label ?? 'Download with Aether (D)';
     this.button = h('button', { type: 'button', class: 'thumb-btn', title: label, 'aria-label': label, hidden: true }, '⬇');
     this.button.addEventListener('pointerdown', (e) => {
-      if (!isUserActivation(e, this.opts)) return;
-      if (this.target && this.workId) this.locked = { target: this.target, workId: this.workId };
+      if (!isUserActivation(e, this.opts) || e.button > 0) return;
+      this.press = this.target && this.workId ? { target: this.target, workId: this.workId, canceled: false } : null;
+      try {
+        this.button.setPointerCapture(e.pointerId);
+      } catch {
+        /* no active pointer (synthetic event): nothing to capture */
+      }
+    });
+    this.button.addEventListener('pointercancel', () => {
+      if (this.press) this.press.canceled = true;
+    });
+    this.button.addEventListener('pointerup', (e) => {
+      // Captured: the click fires on the button even when the pointer was
+      // released elsewhere. A release outside it cancels the press.
+      if (this.press && !this.inside(e)) this.press.canceled = true;
+    });
+    this.button.addEventListener('keydown', (e) => {
+      // Enter / Space activate the focused button with a click that has no
+      // press of its own: never reuse a stale one.
+      if (e.key === 'Enter' || e.key === ' ') this.press = null;
     });
     this.button.addEventListener('click', (e) => {
-      const hit = this.locked ?? (this.target && this.workId ? { target: this.target, workId: this.workId } : null);
-      this.locked = null;
-      if (hit) this.activate(hit.target, hit.workId, e);
+      const press = this.press;
+      this.press = null;
+      if (press) {
+        if (press.canceled) return; // the user moved off or the press was canceled
+        this.activate(press.target, press.workId, e);
+        return;
+      }
+      if (this.target && this.workId) this.activate(this.target, this.workId, e);
     });
     this.button.addEventListener('pointerenter', () => this.cancelHide());
     this.button.addEventListener('pointerleave', (e) => {
@@ -72,6 +107,7 @@ export class HoverButton {
   attach(): void {
     if (this.attached) return;
     this.attached = true;
+    document.addEventListener('pointerdown', this.onDocDown, true);
     document.addEventListener('pointerover', this.onOver, true);
     document.addEventListener('pointerout', this.onOut, true);
     document.addEventListener('pointermove', this.onMove, { capture: true, passive: true });
@@ -82,6 +118,8 @@ export class HoverButton {
   detach(): void {
     if (!this.attached) return;
     this.attached = false;
+    this.press = null;
+    document.removeEventListener('pointerdown', this.onDocDown, true);
     document.removeEventListener('pointerover', this.onOver, true);
     document.removeEventListener('pointerout', this.onOut, true);
     document.removeEventListener('pointermove', this.onMove, true);
@@ -124,11 +162,24 @@ export class HoverButton {
     if (!isUserActivation(e, this.opts)) return false;
     if (!target.isConnected || this.currentWorkId(target) !== workId) {
       this.hide();
+      this.opts.onMiss?.(workId);
       return false;
     }
     this.opts.onActivate(target, workId, e);
     return true;
   }
+
+  /** Is the pointer event inside the button? Unknown geometry counts as inside. */
+  private inside(e: PointerEvent): boolean {
+    const r = this.button.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return true;
+    return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  }
+
+  /** A press that started anywhere else ends any stale press of ours. */
+  private readonly onDocDown = (e: Event): void => {
+    if (!this.opts.root.owns(e.target)) this.press = null;
+  };
 
   private readonly onOver = (e: Event): void => {
     if (this.opts.root.owns(e.target)) {
@@ -158,7 +209,7 @@ export class HoverButton {
   };
 
   private readonly onScroll = (): void => {
-    if (this.button.hidden || this.locked) return;
+    if (this.button.hidden || this.press) return;
     this.hide();
     this.scrollHidden = true;
   };
@@ -179,6 +230,9 @@ export class HoverButton {
 
   private show(el: Element, workId: string): void {
     this.cancelHide();
+    // While pressed the target is frozen (pointer capture normally prevents
+    // this; a scroll-driven re-hover must not retarget either).
+    if (this.press && !this.press.canceled && el !== this.press.target) return;
     const r = el.getBoundingClientRect();
     const x = Math.max(0, r.left + INSET);
     const y = Math.max(0, r.top + INSET);
@@ -201,7 +255,7 @@ export class HoverButton {
 
   hide(): void {
     this.cancelHide();
-    if (this.locked) return;
+    if (this.press && !this.press.canceled) return;
     this.target = null;
     this.workId = null;
     this.button.hidden = true;

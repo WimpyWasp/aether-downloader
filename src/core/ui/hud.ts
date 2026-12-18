@@ -1,5 +1,5 @@
-// Compact Progress HUD (stacked above the dock pill): discovered · accepted · saved · need
-// browser. "You can close this tab" appears only once the job is sealed; the
+// Compact Progress HUD (stacked above the dock pill): discovered · accepted · saved ·
+// skipped (already archived) · need browser. "You can close this tab" appears only once the job is sealed; the
 // beforeunload prompt is armed only while a collection is still unsealed.
 import type { Job } from '../daemon/types.ts';
 import { h, isUserActivation, type ActivationOptions } from './dom.ts';
@@ -16,6 +16,8 @@ export interface HudModel {
   note?: string;
   /** Collection stopped early (end / cloudflare_challenge / …). */
   stopReason?: string;
+  /** Single-work clicks held until the daemon is ready again. */
+  pending?: number;
 }
 
 /** Every handler gets the trusted click event (Wake & Retry wakes in-gesture). */
@@ -82,11 +84,12 @@ export class Hud {
 
     const counter = (n: number, label: string): HTMLElement => h('div', {}, h('b', {}, String(n)), h('span', {}, label));
     const title = h('div', { class: 'hud-title' }, h('span', {}, model.title), h('span', {}, job?.paused ? 'Paused' : terminal ? 'Done' : model.phase === 'asleep' ? 'Asleep' : ''));
-    const counters = h('div', { class: 'hud-counters' }, counter(discovered, 'discovered'), counter(accepted, 'accepted'), counter(saved, 'saved'), counter(needs, 'need browser'));
+    const counters = h('div', { class: 'hud-counters' }, counter(discovered, 'discovered'), counter(accepted, 'accepted'), counter(saved, 'saved'), counter(skipped, 'skipped'), counter(needs, 'need browser'));
     const bar = h('div', { class: 'hud-bar' }, h('i', { style: `width:${pct}%` }));
 
     const notes: HTMLElement[] = [];
     if (model.phase === 'asleep') notes.push(h('div', { class: 'hud-note warn' }, 'Daemon asleep — accepted work is safe; wake it to continue.'));
+    if (model.pending) notes.push(h('div', { class: 'hud-note warn' }, `${model.pending} download${model.pending === 1 ? '' : 's'} waiting for the daemon (dropped after 10 min or on re-pair).`));
     else if (sealed) {
       notes.push(h('div', { class: 'hud-note ok' }, 'You can close this tab.'));
       if (needs > 0) notes.push(h('div', { class: 'hud-note warn' }, `${needs} file${needs === 1 ? '' : 's'} need the browser to repair.`));
