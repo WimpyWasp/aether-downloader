@@ -45,6 +45,29 @@ func TestZerochanURLs(t *testing.T) {
 	}
 }
 
+func TestPixivHashedOriginal(t *testing.T) {
+	p := Pixiv()
+	const base = "https://i.pximg.net/img-original/img/2024/01/02/03/04/05/111-"
+	const hash = "0123456789abcdef0123456789abcdef"
+	const raw = base + hash + "_p3.jpg"
+	id, page, ext, err := p.ParseURL(raw)
+	if err != nil || id != "111" || page != 3 || ext != "jpg" {
+		t.Fatalf("hashed original: %q %d %q %v", id, page, ext, err)
+	}
+	for _, u := range []string{
+		base + hash[1:] + "_p3.jpg",
+		base + hash + "0_p3.jpg",
+		base + "z" + hash[1:] + "_p3.jpg",
+		base + hash + "_p2.jpg",
+		strings.Replace(raw, "111-", "112-", 1),
+		raw + "?query=1",
+	} {
+		if _, err := p.ValidateURL(u, "111", 3); !errors.Is(err, ErrURLNotAllowed) {
+			t.Errorf("accepted %s", u)
+		}
+	}
+}
+
 func TestPixivURLsAndCrossSite(t *testing.T) {
 	p := Pixiv()
 	if ext, err := p.ValidateURL("https://i.pximg.net/img-original/img/2024/01/02/03/04/05/111_p3.png", "111", 3); err != nil || ext != "png" {

@@ -720,3 +720,31 @@ func TestStalledCDNBodyIsRetried(t *testing.T) {
 		t.Fatalf("stall retry: %d hits", n)
 	}
 }
+
+func TestReadyHookLifetime(t *testing.T) {
+	var started, stopped atomic.Int32
+	hook := func(d *app.Deps) func() {
+		started.Add(1)
+		if !d.Ready() || d.Queue == nil || d.Store == nil {
+			t.Error("hook ran before initialization")
+		}
+		return func() {
+			if _, err := d.Store.MaxRev(context.Background()); err != nil {
+				t.Errorf("store closed before cleanup: %v", err)
+			}
+			stopped.Add(1)
+		}
+	}
+	h := startWith(t, "0", fetch.Options{}, "", "", func(o *bootstrap.Options) { o.OnReady = hook })
+	_, err := bootstrap.Start(context.Background(), bootstrap.Options{
+		DataDir: h.dataDir, Addr: h.a.Addr(), LockName: `Local\AetherTest-` + t.Name(), OnReady: hook,
+	})
+	if err != bootstrap.ErrAlreadyRunning {
+		t.Fatalf("duplicate wake: %v", err)
+	}
+	h.a.Deps.Life.RequestStop("tray")
+	h.stop()
+	if started.Load() != 1 || stopped.Load() != 1 {
+		t.Fatalf("started %d, stopped %d", started.Load(), stopped.Load())
+	}
+}

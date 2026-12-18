@@ -21,6 +21,7 @@ const APIVersion = 1
 
 // Queue is the scheduler as seen by handlers.
 type Queue interface {
+	Active() int
 	Notify()
 	Cancel(outputIDs []int64)
 }

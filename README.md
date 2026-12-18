@@ -191,11 +191,22 @@ Open `https://www.pixiv.net/` (for Pixiv) and `https://www.zerochan.net/` (for Z
 3. **Zerochan check:** Open an image detail page and click **Download original** (or hover a thumbnail and press `D`) -> the file appears under `<archiveRoot>\zerochan\...`.
 4. **Wake test (optional):** Run `& $cli stop` (or `"$AETHERD" stop`), reload the site tab, and click **Wake** (or trigger a download) to confirm `aether://wake` restarts the daemon automatically.
 
+### Windows system tray
+
+When a browser wake starts `aetherdw.exe`, the AetherDownloader icon appears once the daemon is ready. Check the hidden icons next to the clock if you don't see it. Right-click the icon to see the version and active download count.
+
+- **Open archive folder** opens the configured archive in Explorer. It is disabled if the archive was unavailable at startup.
+- **Open config** opens `config.toml` in Notepad, or the data folder if the file is missing.
+- **Open logs** opens the [log folder](#logs).
+- **Stop** drains the daemon and removes the icon. A later browser wake can start it again.
+
+Refreshing the status leaves the idle timer alone. The icon disappears on idle shutdown. Only the first launcher owns the daemon. If you started it with `aetherd run` or `aetherd wake`, stop it and use **Wake** in the browser to get the tray icon.
+
 ## Daemon CLI Reference
 
 ```text
 aetherd run                                  Run in the foreground
-aetherd wake                                 Windowless aether://wake entry point (invoked by aetherdw.exe)
+aetherd wake                                 Wake or run without a tray icon
 aetherd status                               Show running daemon status
 aetherd stop                                 Drain and stop the daemon
 aetherd install [--archive DIR] [--port N] [--idle 15m] [--verbose-log on|off]
@@ -207,7 +218,7 @@ aetherd probe [--archive DIR] [--live-cdn --pixiv-url U --zerochan-url U]
 aetherd version                              Print version
 ```
 
-- `aetherd wake` is the windowless `aether://wake` entry point invoked by `aetherdw.exe`. Running `aetherd.exe wake` directly in a console blocks until stopped or idle; in PowerShell, use `Start-Process 'aether://wake'` to launch detached.
+- Running `aetherd.exe wake` directly in a console blocks until stopped or idle when it starts the daemon. In PowerShell, use `Start-Process 'aether://wake'` to launch the tray version.
 - By default, configuration, SQLite history (`aether.db`), tokens, and logs live in `%LOCALAPPDATA%\Aether` on Windows, `$XDG_DATA_HOME/aether` or `~/.local/share/aether` on Linux/macOS, or `$AETHER_DATA_DIR` when set.
 
 ## Configuration (`config.toml`)

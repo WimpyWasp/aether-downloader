@@ -66,7 +66,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case "run":
 		err = cmdRun(rest, stderr)
 	case "wake":
-		return RunWake(rest)
+		return RunWake(rest, nil)
 	case "status":
 		err = cmdStatus(stdout)
 	case "stop":
@@ -123,7 +123,7 @@ func cmdRun(args []string, stderr io.Writer) error {
 // healthy it exits 0 without touching the log files; if one is draining it
 // waits (≤5 s) and takes over. Failures after the lock is taken are written
 // to the error log by bootstrap.
-func RunWake(args []string) int {
+func RunWake(args []string, onReady bootstrap.ReadyHook) int {
 	dataDir, err := config.DataDir()
 	if err != nil {
 		return 1
@@ -133,7 +133,7 @@ func RunWake(args []string) int {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	err = bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, FileLogs: true, IgnoredArgs: len(args)})
+	err = bootstrap.Run(ctx, bootstrap.Options{Version: Version, DataDir: dataDir, FileLogs: true, IgnoredArgs: len(args), OnReady: onReady})
 	if errors.Is(err, bootstrap.ErrAlreadyRunning) {
 		return 0
 	}

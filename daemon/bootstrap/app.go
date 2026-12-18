@@ -47,8 +47,13 @@ import (
 	"github.com/WimpyWasp/aether-downloader/daemon/routes"
 )
 
+// ReadyHook starts an optional companion after readiness. It must return
+// promptly. Its cleanup runs before the scheduler, archive and lock close.
+type ReadyHook func(*app.Deps) func()
+
 // Options configure Start. Zero values mean production defaults.
 type Options struct {
+	OnReady ReadyHook
 	Version string
 	DataDir string
 	Config  *config.Config // nil: load from DataDir
@@ -79,17 +84,18 @@ var ErrAlreadyRunning = errors.New("aetherd is already running")
 type App struct {
 	Deps *app.Deps
 
-	opts     Options
-	lock     lock.Lock
-	ln       net.Listener
-	srv      *http.Server
-	serveErr chan error
-	initDone chan struct{}
-	initErr  error
-	cancel   context.CancelFunc
-	sched    *jobs.Scheduler
-	schedWG  sync.WaitGroup
-	logs     *logx.Logs
+	opts          Options
+	lock          lock.Lock
+	ln            net.Listener
+	srv           *http.Server
+	serveErr      chan error
+	initDone      chan struct{}
+	stopCompanion func()
+	initErr       error
+	cancel        context.CancelFunc
+	sched         *jobs.Scheduler
+	schedWG       sync.WaitGroup
+	logs          *logx.Logs
 }
 
 // Start brings the daemon up to "serving ping" and continues the cold start
@@ -289,6 +295,9 @@ func (a *App) coldStart(ctx context.Context) {
 		return
 	}
 	a.Deps.Life.SetReady()
+	if draining, _ := a.Deps.Life.Draining(); !draining && a.opts.OnReady != nil {
+		a.stopCompanion = a.opts.OnReady(a.Deps)
+	}
 	a.Deps.Logger.Info("ready", "rev", a.Deps.Rev.Current())
 }
 
@@ -441,6 +450,9 @@ func (a *App) shutdown() error {
 	// refused connection and waits on the lock instead of exiting.
 	_ = a.srv.Shutdown(sctx)
 	<-a.initDone
+	if a.stopCompanion != nil {
+		a.stopCompanion()
+	}
 	a.cancel()
 	a.schedWG.Wait()
 	if a.Deps.Store != nil {

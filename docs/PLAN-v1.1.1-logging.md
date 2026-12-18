@@ -1,6 +1,6 @@
 # Plan: v1.1.1 error logging and silent-drop fixes, then v1.2.0 tray
 
-Status: v1.1.1 implemented (not yet tagged). v1.2.0 tray: plan only.
+Status: v1.1.1 released. v1.2.0 tray implemented locally.
 Council: R1 Opus 6.5 / Astra 7 / Neon 6. R2 Opus 7.5 / Astra 7.5 / Neon 7. R3 Opus 7.5 / Astra 8.5 / Neon 8.
 The approved overrides below replace the matching parts of the plan. Where
 the plan text and the overrides differ, the overrides apply.

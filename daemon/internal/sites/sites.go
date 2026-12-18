@@ -319,7 +319,7 @@ func Pixiv() *Policy {
 		MaxBytes:         1 << 30,
 		workID:           idRe,
 		pathRules: []pathRule{
-			{re: regexp.MustCompile(`^/img-original/img/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/([1-9][0-9]{0,11})_p([0-9]{1,4})\.(jpg|jpeg|png|gif)$`), idGroup: 1, pageGroup: 2, extGroup: 3},
+			{re: regexp.MustCompile(`^/img-original/img/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/([1-9][0-9]{0,11})(?:-[0-9a-f]{32})?_p([0-9]{1,4})\.(jpg|jpeg|png|gif)$`), idGroup: 1, pageGroup: 2, extGroup: 3},
 			{re: regexp.MustCompile(`^/img-zip-ugoira/img/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{2}/([1-9][0-9]{0,11})_ugoira[0-9]{2,5}x[0-9]{2,5}\.zip$`), idGroup: 1, fixedExt: "zip"},
 		},
 		vars: func(w *models.WorkFacts) map[string]string {

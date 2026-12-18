@@ -11,6 +11,7 @@ import (
 
 	"github.com/WimpyWasp/aether-downloader/daemon/console"
 	"github.com/WimpyWasp/aether-downloader/daemon/internal/config"
+	"github.com/WimpyWasp/aether-downloader/daemon/internal/tray"
 )
 
 func main() {
@@ -25,5 +26,5 @@ func main() {
 	if len(os.Args) > 1 {
 		args = os.Args[2:] // os.Args[1] is "wake"; anything else is ignored
 	}
-	os.Exit(console.RunWake(args))
+	os.Exit(console.RunWake(args, tray.Start))
 }
